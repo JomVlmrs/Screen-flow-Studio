@@ -1,0 +1,703 @@
+package com.example.service
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.AudioManager
+import android.media.MediaRecorder
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Binder
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
+import android.util.Log
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.app.NotificationCompat
+import com.example.MainActivity
+import com.example.data.MicrophoneDetector
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.abs
+
+class ScreenRecordService : Service() {
+
+    private val binder = LocalBinder()
+    private var mediaProjection: MediaProjection? = null
+    private var mediaRecorder: MediaRecorder? = null
+    private var virtualDisplay: VirtualDisplay? = null
+
+    private var isRecording = false
+    private var isPaused = false
+    private var isMicMuted = false
+    private var isStoppingRecording = false
+    private var recordingFile: File? = null
+
+    private val mediaProjectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            Log.d("ScreenRecordService", "MediaProjection stopped")
+            stopRecordingAndMaybeKeepWidget()
+        }
+    }
+
+    private var windowManager: WindowManager? = null
+    private var floatingView: View? = null
+    private var floatingParams: WindowManager.LayoutParams? = null
+    private var isFloatingWidgetVisible = false
+
+    // Floating widget tool buttons (updated in place for Start, Pause, Resume, Stop + Mic toggle)
+    private var micToggleView: TextView? = null
+    private var statusDotView: View? = null
+    private var startBtnView: TextView? = null
+    private var pauseResumeBtnView: TextView? = null
+    private var stopCloseBtnView: TextView? = null
+
+    private var screenWidth = 1080
+    private var screenHeight = 1920
+    private var screenDensity = 1
+    private var bitrate = 8 * 1000 * 1000
+    private var frameRate = 60
+    private var audioSourceMode = 1 // 0: Muted, 1: Mic, 2: Internal, 3: Both
+    private var showWidget = true
+    private var preferredMicDeviceId = -1
+
+    inner class LocalBinder : Binder() {
+        fun getService(): ScreenRecordService = this@ScreenRecordService
+    }
+
+    override fun onBind(intent: Intent): IBinder = binder
+
+    companion object {
+        const val CHANNEL_ID = "ScreenRecordServiceChannel"
+        const val NOTIFICATION_ID = 1001
+
+        const val ACTION_START = "ACTION_START"
+        const val ACTION_PAUSE = "ACTION_PAUSE"
+        const val ACTION_RESUME = "ACTION_RESUME"
+        const val ACTION_STOP = "ACTION_STOP"
+        const val ACTION_SHOW_WIDGET = "ACTION_SHOW_WIDGET"
+        const val ACTION_HIDE_WIDGET = "ACTION_HIDE_WIDGET"
+        const val ACTION_SET_MIC_MUTED = "ACTION_SET_MIC_MUTED"
+
+        const val EXTRA_RESULT_CODE = "resultCode"
+        const val EXTRA_RESULT_DATA = "resultData"
+        const val EXTRA_WIDTH = "width"
+        const val EXTRA_HEIGHT = "height"
+        const val EXTRA_DENSITY = "density"
+        const val EXTRA_BITRATE = "bitrate"
+        const val EXTRA_FRAMERATE = "framerate"
+        const val EXTRA_AUDIO_MODE = "audioMode"
+        const val EXTRA_SHOW_WIDGET = "showWidget"
+        const val EXTRA_PREFERRED_MIC_ID = "preferredMicId"
+        const val EXTRA_MIC_MUTED = "micMuted"
+        const val EXTRA_AUTO_START_RECORDING = "autoStartRecording"
+
+        private val _isRecordingFlow = MutableStateFlow(false)
+        val isRecordingFlow: StateFlow<Boolean> = _isRecordingFlow.asStateFlow()
+
+        private val _isPausedFlow = MutableStateFlow(false)
+        val isPausedFlow: StateFlow<Boolean> = _isPausedFlow.asStateFlow()
+
+        private val _isMicMutedFlow = MutableStateFlow(false)
+        val isMicMutedFlow: StateFlow<Boolean> = _isMicMutedFlow.asStateFlow()
+
+        private val _isWidgetVisibleFlow = MutableStateFlow(false)
+        val isWidgetVisibleFlow: StateFlow<Boolean> = _isWidgetVisibleFlow.asStateFlow()
+
+        var isServiceRunning = false
+            private set
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        isMicMuted = audioManager.isMicrophoneMute
+        _isMicMutedFlow.value = isMicMuted
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null) return START_NOT_STICKY
+
+        when (intent.action) {
+            ACTION_SHOW_WIDGET -> {
+                showWidget = true
+                if (canShowOverlay()) {
+                    showOrUpdateFloatingWidget()
+                }
+            }
+            ACTION_HIDE_WIDGET -> {
+                showWidget = false
+                removeFloatingWidget()
+                if (!isRecording) {
+                    stopSelf()
+                }
+            }
+            ACTION_SET_MIC_MUTED -> {
+                val muted = intent.getBooleanExtra(EXTRA_MIC_MUTED, false)
+                applyMicMute(muted)
+            }
+            ACTION_START -> {
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                @Suppress("DEPRECATION")
+                val resultData = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+                screenWidth = intent.getIntExtra(EXTRA_WIDTH, 1080)
+                screenHeight = intent.getIntExtra(EXTRA_HEIGHT, 1920)
+                screenDensity = intent.getIntExtra(EXTRA_DENSITY, 1)
+                bitrate = intent.getIntExtra(EXTRA_BITRATE, 8 * 1000 * 1000)
+                frameRate = intent.getIntExtra(EXTRA_FRAMERATE, 60)
+                audioSourceMode = intent.getIntExtra(EXTRA_AUDIO_MODE, 1)
+                showWidget = intent.getBooleanExtra(EXTRA_SHOW_WIDGET, true)
+                preferredMicDeviceId = intent.getIntExtra(EXTRA_PREFERRED_MIC_ID, -1)
+
+                if (resultCode != Activity.RESULT_CANCELED && resultData != null) {
+                    isStoppingRecording = false
+                    startForeground(NOTIFICATION_ID, createNotification("Recording screen..."))
+                    isServiceRunning = true
+                    val started = startRecording(resultCode, resultData)
+                    if (started) {
+                        if (showWidget && canShowOverlay()) {
+                            showOrUpdateFloatingWidget()
+                        } else if (!showWidget) {
+                            removeFloatingWidget()
+                        }
+                    }
+                }
+            }
+            ACTION_PAUSE -> {
+                pauseRecording()
+            }
+            ACTION_RESUME -> {
+                resumeRecording()
+            }
+            ACTION_STOP -> {
+                stopRecordingAndMaybeKeepWidget()
+            }
+        }
+
+        return START_STICKY
+    }
+
+    private fun canShowOverlay(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val serviceChannel = NotificationChannel(
+                CHANNEL_ID,
+                "Screen Recorder Service Channel",
+                NotificationManager.IMPORTANCE_DEFAULT
+            )
+            val manager = getSystemService(NotificationManager::class.java)
+            manager?.createNotificationChannel(serviceChannel)
+        }
+    }
+
+    private fun createNotification(content: String): Notification {
+        val notificationIntent = Intent(this, MainActivity::class.java)
+        val pendingIntent = PendingIntent.getActivity(
+            this, 0, notificationIntent, PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val toggleIntent = Intent(this, ScreenRecordService::class.java).apply {
+            action = if (isPaused) ACTION_RESUME else ACTION_PAUSE
+        }
+        val togglePendingIntent = PendingIntent.getService(
+            this, 2, toggleIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val stopIntent = Intent(this, ScreenRecordService::class.java).apply { action = ACTION_STOP }
+        val stopPendingIntent = PendingIntent.getService(
+            this, 1, stopIntent, PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("ScreenCast Recorder")
+            .setContentText(content)
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setContentIntent(pendingIntent)
+            .addAction(
+                if (isPaused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
+                if (isPaused) "Resume" else "Pause",
+                togglePendingIntent
+            )
+            .addAction(android.R.drawable.ic_delete, "Stop", stopPendingIntent)
+            .setOngoing(true)
+            .build()
+    }
+
+    private fun updateNotification() {
+        if (!isRecording) return
+        val manager = getSystemService(NotificationManager::class.java)
+        val label = if (isPaused) "Recording paused" else "Recording screen..."
+        manager?.notify(NOTIFICATION_ID, createNotification(label))
+    }
+
+    private fun startRecording(resultCode: Int, resultData: Intent): Boolean {
+        return try {
+            val mediaProjectionManager =
+                getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val projection = mediaProjectionManager.getMediaProjection(resultCode, resultData)
+                ?: throw IllegalStateException("MediaProjection returned null")
+            mediaProjection = projection
+            projection.registerCallback(mediaProjectionCallback, Handler(Looper.getMainLooper()))
+
+            val dateFormat = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault())
+            val fileName = "ScreenCast_${dateFormat.format(Date())}.mp4"
+            val storageDir = getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+            if (storageDir != null && !storageDir.exists()) {
+                storageDir.mkdirs()
+            }
+            recordingFile = File(storageDir, fileName)
+
+            mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(this)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }.apply {
+                if (audioSourceMode > 0) {
+                    setAudioSource(MediaRecorder.AudioSource.MIC)
+                }
+                setVideoSource(MediaRecorder.VideoSource.SURFACE)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+                if (audioSourceMode > 0) {
+                    setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                }
+                setVideoEncodingBitRate(bitrate)
+                setVideoFrameRate(frameRate)
+                setVideoSize(screenWidth, screenHeight)
+                setOutputFile(recordingFile!!.absolutePath)
+                if (audioSourceMode > 0 && preferredMicDeviceId > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    try {
+                        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        val chosenMic = MicrophoneDetector.findDeviceById(audioManager, preferredMicDeviceId)
+                        if (chosenMic != null) {
+                            setPreferredDevice(chosenMic)
+                            Log.d("ScreenRecordService", "Using preferred mic: ${chosenMic.productName} (id=${chosenMic.id})")
+                        }
+                    } catch (e: Exception) {
+                        Log.w("ScreenRecordService", "Could not route preferred mic, falling back to default", e)
+                    }
+                }
+                prepare()
+            }
+
+            virtualDisplay = projection.createVirtualDisplay(
+                "ScreenRecordService",
+                screenWidth,
+                screenHeight,
+                screenDensity,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                mediaRecorder?.surface,
+                null,
+                null
+            )
+
+            mediaRecorder?.start()
+            isRecording = true
+            isPaused = false
+            _isRecordingFlow.value = true
+            _isPausedFlow.value = false
+            updateNotification()
+            updateFloatingWidgetAppearance()
+            Log.d("ScreenRecordService", "Recording started: ${recordingFile?.absolutePath}")
+            true
+        } catch (e: Exception) {
+            Log.e("ScreenRecordService", "Failed to start recording", e)
+            stopRecordingAndMaybeKeepWidget()
+            false
+        }
+    }
+
+    private fun pauseRecording() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isRecording && !isPaused) {
+            try {
+                mediaRecorder?.pause()
+                isPaused = true
+                _isPausedFlow.value = true
+                updateNotification()
+                updateFloatingWidgetAppearance()
+                Log.d("ScreenRecordService", "Recording paused")
+            } catch (e: Exception) {
+                Log.e("ScreenRecordService", "Failed to pause recording", e)
+            }
+        }
+    }
+
+    private fun resumeRecording() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isRecording && isPaused) {
+            try {
+                mediaRecorder?.resume()
+                isPaused = false
+                _isPausedFlow.value = false
+                updateNotification()
+                updateFloatingWidgetAppearance()
+                Log.d("ScreenRecordService", "Recording resumed")
+            } catch (e: Exception) {
+                Log.e("ScreenRecordService", "Failed to resume recording", e)
+            }
+        }
+    }
+
+    private fun stopRecordingAndMaybeKeepWidget() {
+        releaseRecordingResources()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        isServiceRunning = false
+
+        if (showWidget && canShowOverlay()) {
+            showOrUpdateFloatingWidget()
+        } else {
+            removeFloatingWidget()
+            stopSelf()
+        }
+    }
+
+    private fun releaseRecordingResources() {
+        if (isStoppingRecording) return
+        isStoppingRecording = true
+        try {
+            if (isRecording) {
+                try {
+                    mediaRecorder?.stop()
+                } catch (e: Exception) {
+                    Log.e("ScreenRecordService", "Error stopping MediaRecorder", e)
+                }
+            }
+            mediaRecorder?.reset()
+            mediaRecorder?.release()
+            mediaRecorder = null
+
+            virtualDisplay?.release()
+            virtualDisplay = null
+
+            mediaProjection?.let { projection ->
+                try {
+                    projection.unregisterCallback(mediaProjectionCallback)
+                } catch (e: Exception) {
+                    Log.w("ScreenRecordService", "Error unregistering MediaProjection callback", e)
+                }
+                projection.stop()
+            }
+            mediaProjection = null
+        } catch (e: Exception) {
+            Log.e("ScreenRecordService", "Error stopping recording", e)
+        } finally {
+            isRecording = false
+            isPaused = false
+            _isRecordingFlow.value = false
+            _isPausedFlow.value = false
+            isStoppingRecording = false
+            updateFloatingWidgetAppearance()
+        }
+    }
+
+    private fun dp(value: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
+    }
+
+    private fun pillDrawable(fillColor: Int, strokeColor: Int = Color.TRANSPARENT, strokeDp: Int = 1): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(999).toFloat()
+            setColor(fillColor)
+            if (strokeColor != Color.TRANSPARENT) {
+                setStroke(dp(strokeDp), strokeColor)
+            }
+        }
+    }
+
+    private fun spacerMargin(startDp: Int = 6): LinearLayout.LayoutParams {
+        return LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            marginStart = dp(startDp)
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showOrUpdateFloatingWidget() {
+        if (isFloatingWidgetVisible && floatingView != null) {
+            updateFloatingWidgetAppearance()
+            return
+        }
+        try {
+            val layoutParamsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            } else {
+                @Suppress("DEPRECATION")
+                WindowManager.LayoutParams.TYPE_PHONE
+            }
+
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                layoutParamsType,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = dp(12)
+                y = dp(140)
+            }
+            floatingParams = params
+
+            val container = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = pillDrawable(0xF0131720.toInt(), 0xFF2A3142.toInt(), 1)
+                setPadding(dp(7), dp(6), dp(7), dp(6))
+                elevation = dp(12).toFloat()
+            }
+
+            // 1. Live Mic Toggle Pill (MIC ON / MUTED)
+            val micToggle = TextView(this).apply {
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                setOnClickListener {
+                    applyMicMute(!isMicMuted)
+                }
+            }
+            micToggleView = micToggle
+
+            // 2. Live Status Dot
+            val statusDot = View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+                    marginStart = dp(8)
+                    marginEnd = dp(4)
+                }
+            }
+            statusDotView = statusDot
+
+            // 3. START tool button (visible when idle)
+            val startBtn = TextView(this).apply {
+                text = "START"
+                setTextColor(0xFF062030.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                background = pillDrawable(0xFF38BDF8.toInt())
+                setPadding(dp(11), dp(8), dp(11), dp(8))
+                layoutParams = spacerMargin(4)
+                setOnClickListener {
+                    if (!isRecording) {
+                        val launchIntent = Intent(this@ScreenRecordService, MainActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            putExtra(EXTRA_AUTO_START_RECORDING, true)
+                        }
+                        startActivity(launchIntent)
+                    }
+                }
+            }
+            startBtnView = startBtn
+
+            // 4. PAUSE / RESUME tool button (visible while recording)
+            val pauseResumeBtn = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                setPadding(dp(11), dp(8), dp(11), dp(8))
+                layoutParams = spacerMargin(4)
+                setOnClickListener {
+                    if (isRecording) {
+                        if (isPaused) {
+                            resumeRecording()
+                        } else {
+                            pauseRecording()
+                        }
+                    }
+                }
+            }
+            pauseResumeBtnView = pauseResumeBtn
+
+            // 5. STOP tool button (while recording) / ✕ close button (when idle)
+            val stopCloseBtn = TextView(this).apply {
+                setTextColor(0xFFF1F5F9.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                setPadding(dp(11), dp(8), dp(11), dp(8))
+                layoutParams = spacerMargin(6)
+                setOnClickListener {
+                    if (isRecording) {
+                        stopRecordingAndMaybeKeepWidget()
+                    } else {
+                        showWidget = false
+                        removeFloatingWidget()
+                        stopSelf()
+                    }
+                }
+            }
+            stopCloseBtnView = stopCloseBtn
+
+            container.addView(micToggle)
+            container.addView(statusDot)
+            container.addView(startBtn)
+            container.addView(pauseResumeBtn)
+            container.addView(stopCloseBtn)
+
+            // Drag support so users can reposition the widget anywhere on screen
+            var initialX = 0
+            var initialY = 0
+            var initialTouchX = 0f
+            var initialTouchY = 0f
+            var isDragging = false
+
+            container.setOnTouchListener { _, event ->
+                when (event.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        initialX = params.x
+                        initialY = params.y
+                        initialTouchX = event.rawX
+                        initialTouchY = event.rawY
+                        isDragging = false
+                        false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = event.rawX - initialTouchX
+                        val dy = event.rawY - initialTouchY
+                        if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
+                            isDragging = true
+                            params.x = initialX + dx.toInt()
+                            params.y = initialY + dy.toInt()
+                            windowManager?.updateViewLayout(container, params)
+                        }
+                        isDragging
+                    }
+                    MotionEvent.ACTION_UP -> isDragging
+                    else -> false
+                }
+            }
+
+            floatingView = container
+            windowManager?.addView(floatingView, params)
+            isFloatingWidgetVisible = true
+            _isWidgetVisibleFlow.value = true
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            isMicMuted = audioManager.isMicrophoneMute
+            _isMicMutedFlow.value = isMicMuted
+            updateFloatingWidgetAppearance()
+        } catch (e: Exception) {
+            Log.e("ScreenRecordService", "Failed to show floating widget", e)
+        }
+    }
+
+    private fun applyMicMute(muted: Boolean) {
+        isMicMuted = muted
+        _isMicMutedFlow.value = muted
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audioManager.isMicrophoneMute = muted
+        } catch (e: Exception) {
+            Log.e("ScreenRecordService", "Failed to update microphone mute state", e)
+        }
+        updateFloatingWidgetAppearance()
+    }
+
+    private fun updateFloatingWidgetAppearance() {
+        val micToggle = micToggleView ?: return
+        val statusDot = statusDotView ?: return
+        val startBtn = startBtnView ?: return
+        val pauseResumeBtn = pauseResumeBtnView ?: return
+        val stopCloseBtn = stopCloseBtnView ?: return
+
+        // Mic button state
+        if (isMicMuted) {
+            micToggle.text = "MUTED"
+            micToggle.background = pillDrawable(0xFFDC2626.toInt())
+        } else {
+            micToggle.text = "MIC ON"
+            micToggle.background = pillDrawable(0xFF16A34A.toInt())
+        }
+
+        // Start / Pause / Resume / Stop states
+        if (!isRecording) {
+            statusDot.background = pillDrawable(0xFF38BDF8.toInt())
+            startBtn.visibility = View.VISIBLE
+            pauseResumeBtn.visibility = View.GONE
+            stopCloseBtn.text = "✕"
+            stopCloseBtn.setTextColor(0xFF94A3B8.toInt())
+            stopCloseBtn.background = pillDrawable(0xFF232938.toInt(), 0xFF3A4358.toInt(), 1)
+        } else if (isPaused) {
+            statusDot.background = pillDrawable(0xFFF59E0B.toInt())
+            startBtn.visibility = View.GONE
+            pauseResumeBtn.visibility = View.VISIBLE
+            pauseResumeBtn.text = "RESUME"
+            pauseResumeBtn.setTextColor(0xFF052414.toInt())
+            pauseResumeBtn.background = pillDrawable(0xFF22C55E.toInt())
+            stopCloseBtn.text = "STOP"
+            stopCloseBtn.setTextColor(0xFFFECACA.toInt())
+            stopCloseBtn.background = pillDrawable(0xFF3B1218.toInt(), 0xFFEF4444.toInt(), 1)
+        } else {
+            statusDot.background = pillDrawable(0xFFEF4444.toInt())
+            startBtn.visibility = View.GONE
+            pauseResumeBtn.visibility = View.VISIBLE
+            pauseResumeBtn.text = "PAUSE"
+            pauseResumeBtn.setTextColor(0xFF2B1A02.toInt())
+            pauseResumeBtn.background = pillDrawable(0xFFF59E0B.toInt())
+            stopCloseBtn.text = "STOP"
+            stopCloseBtn.setTextColor(0xFFFECACA.toInt())
+            stopCloseBtn.background = pillDrawable(0xFF3B1218.toInt(), 0xFFEF4444.toInt(), 1)
+        }
+    }
+
+    private fun removeFloatingWidget() {
+        if (isFloatingWidgetVisible && floatingView != null) {
+            try {
+                windowManager?.removeView(floatingView)
+            } catch (e: Exception) {
+                Log.e("ScreenRecordService", "Error removing floating widget", e)
+            }
+        }
+        floatingView = null
+        floatingParams = null
+        micToggleView = null
+        statusDotView = null
+        startBtnView = null
+        pauseResumeBtnView = null
+        stopCloseBtnView = null
+        isFloatingWidgetVisible = false
+        _isWidgetVisibleFlow.value = false
+    }
+
+    override fun onDestroy() {
+        releaseRecordingResources()
+        removeFloatingWidget()
+        isServiceRunning = false
+        super.onDestroy()
+    }
+}

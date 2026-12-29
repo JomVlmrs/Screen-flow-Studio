@@ -1,0 +1,6 @@
+{
+  "name": "ScreenCast Recorder",
+  "description": "Android screen recorder with floating control widget, real-time dBFS audio mixer, live Hear My Voice monitoring, deduplicated mic selection, and Microphone Filter.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

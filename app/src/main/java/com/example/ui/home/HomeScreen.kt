@@ -1,0 +1,740 @@
+package com.example.ui.home
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.LiveTv
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.Widgets
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.AudioPreset
+import com.example.data.AudioSourceMode
+import com.example.data.RecorderSettings
+import com.example.ui.components.FloatingWidgetPreviewPill
+import com.example.ui.components.IconBadge
+import com.example.ui.components.SpecPill
+import com.example.ui.components.StudioCard
+import com.example.ui.components.StudioSectionHeader
+import com.example.ui.theme.MonoFontFamily
+import kotlinx.coroutines.delay
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HomeScreen(
+    settings: RecorderSettings,
+    isRecording: Boolean,
+    isPaused: Boolean = false,
+    recordingCount: Int,
+    onStartRecordingClick: () -> Unit,
+    onPauseRecordingClick: () -> Unit = {},
+    onResumeRecordingClick: () -> Unit = {},
+    onStopRecordingClick: () -> Unit,
+    onUpdateSettings: (RecorderSettings) -> RecorderSettings,
+    onNavigateToMixer: () -> Unit,
+    onNavigateToMicFilters: () -> Unit,
+    onNavigateToRecordings: () -> Unit,
+    onNavigateToSettings: () -> Unit,
+    contentPadding: PaddingValues = PaddingValues(0.dp)
+) {
+    var elapsedSeconds by remember { mutableLongStateOf(0L) }
+    var previewMicMuted by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isRecording, isPaused) {
+        if (!isRecording) {
+            elapsedSeconds = 0L
+        } else if (!isPaused) {
+            while (true) {
+                delay(1000L)
+                elapsedSeconds++
+            }
+        }
+    }
+
+    val pulseTransition = rememberInfiniteTransition(label = "rec_pulse")
+    val ringScale by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = if (isRecording) 1.24f else 1.08f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(if (isRecording) 950 else 2200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "ring_scale"
+    )
+    val ringAlpha by pulseTransition.animateFloat(
+        initialValue = if (isRecording) 0.42f else 0.2f,
+        targetValue = 0.04f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(if (isRecording) 950 else 2200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "ring_alpha"
+    )
+
+    val heroAccent by animateColorAsState(
+        targetValue = if (isRecording) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+        animationSpec = tween(250),
+        label = "hero_accent"
+    )
+
+    val resolutionLabel = when (settings.resolutionWidth) {
+        1080 -> "1080p"
+        720 -> "720p"
+        else -> "480p"
+    }
+
+    val activeFilterCount = listOf(
+        settings.noiseSuppressionEnabled,
+        settings.noiseGateEnabled,
+        settings.compressorEnabled,
+        settings.limiterEnabled
+    ).count { it }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                ),
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        listOf(
+                                            MaterialTheme.colorScheme.primary,
+                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                                        )
+                                    )
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Videocam,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = "ScreenCast",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onBackground
+                            )
+                            Text(
+                                text = if (isRecording) "Recording live" else "Studio ready",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isRecording) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    SpecPill(
+                        label = if (isRecording) "LIVE" else "READY",
+                        containerColor = if (isRecording) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = if (isRecording) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+                        leadingDotColor = if (isRecording) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    IconButton(
+                        onClick = onNavigateToSettings,
+                        modifier = Modifier.testTag("open_settings_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = "Settings",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(bottom = contentPadding.calculateBottomPadding())
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            // Hero Studio Recording Console
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(28.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = heroAccent.copy(alpha = if (isRecording) 0.55f else 0.25f)
+                )
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(
+                                    heroAccent.copy(alpha = if (isRecording) 0.22f else 0.14f),
+                                    Color.Transparent
+                                ),
+                                radius = 560f
+                            )
+                        )
+                        .padding(horizontal = 20.dp, vertical = 24.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        // Top spec pills row
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SpecPill(label = resolutionLabel)
+                            SpecPill(label = "${settings.frameRate} FPS")
+                            SpecPill(label = "${settings.bitrateMbps} Mbps")
+                        }
+
+                        // Pulsing tactile record button
+                        Box(
+                            modifier = Modifier.size(144.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(124.dp)
+                                    .scale(ringScale)
+                                    .clip(CircleShape)
+                                    .background(heroAccent.copy(alpha = ringAlpha))
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(110.dp)
+                                    .clip(CircleShape)
+                                    .border(
+                                        width = 2.dp,
+                                        color = heroAccent.copy(alpha = 0.5f),
+                                        shape = CircleShape
+                                    )
+                            )
+                            Surface(
+                                onClick = {
+                                    if (isRecording) onStopRecordingClick() else onStartRecordingClick()
+                                },
+                                modifier = Modifier
+                                    .size(92.dp)
+                                    .testTag("hero_record_button"),
+                                shape = CircleShape,
+                                color = heroAccent,
+                                shadowElevation = 10.dp
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    if (isRecording) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Stop,
+                                            contentDescription = "Stop Recording",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(40.dp)
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(CircleShape)
+                                                .background(Color.White)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Status headline + live timer
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = if (isRecording) formatElapsed(elapsedSeconds) else "Tap to Record",
+                                style = if (isRecording) {
+                                    MaterialTheme.typography.headlineLarge.copy(fontFamily = MonoFontFamily)
+                                } else {
+                                    MaterialTheme.typography.headlineMedium
+                                },
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (isRecording) {
+                                    if (isPaused) "Paused · Tap resume or stop"
+                                    else "Capturing screen & audio · Tap pause or stop"
+                                } else {
+                                    "${settings.audioPreset.label} · ${
+                                        if (settings.countdownSeconds == 0) "Instant start" else "${settings.countdownSeconds}s countdown"
+                                    }"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (isPaused) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        // Primary CTA Row (Start when idle, Pause/Resume + Stop while recording)
+                        if (isRecording) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        if (isPaused) onResumeRecordingClick() else onPauseRecordingClick()
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(50.dp)
+                                        .testTag("pause_resume_cta"),
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (isPaused) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary,
+                                        contentColor = if (isPaused) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onTertiary
+                                    )
+                                ) {
+                                    Icon(
+                                        imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isPaused) "Resume" else "Pause",
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+                                Button(
+                                    onClick = onStopRecordingClick,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(50.dp)
+                                        .testTag("primary_record_cta"),
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                        contentColor = Color.White
+                                    )
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Stop,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Stop",
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+                            }
+                        } else {
+                            Button(
+                                onClick = onStartRecordingClick,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(50.dp)
+                                    .testTag("primary_record_cta"),
+                                shape = RoundedCornerShape(16.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    contentColor = MaterialTheme.colorScheme.onPrimary
+                                )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Start Screen Recording",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Floating Control Widget Card with Live Preview
+            StudioCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        IconBadge(
+                            icon = Icons.Rounded.Widgets,
+                            tint = MaterialTheme.colorScheme.primary,
+                            containerColor = MaterialTheme.colorScheme.primaryContainer
+                        )
+                        Column {
+                            Text(
+                                text = "Floating Control Widget",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (settings.showFloatingWidget) "Draggable overlay with live mic toggle" else "Hidden during recording",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = settings.showFloatingWidget,
+                        onCheckedChange = { onUpdateSettings(settings.copy(showFloatingWidget = it)) },
+                        modifier = Modifier.testTag("floating_widget_switch"),
+                        colors = SwitchDefaults.colors(
+                            checkedTrackColor = MaterialTheme.colorScheme.primary,
+                            checkedThumbColor = MaterialTheme.colorScheme.onPrimary
+                        )
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.background.copy(alpha = 0.7f))
+                        .padding(vertical = 12.dp, horizontal = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FloatingWidgetPreviewPill(
+                            isMicMuted = previewMicMuted,
+                            isRecording = isRecording,
+                            isPaused = isPaused,
+                            onToggleMic = { previewMicMuted = !previewMicMuted },
+                            enabled = settings.showFloatingWidget
+                        )
+                        Text(
+                            text = if (settings.showFloatingWidget) "Tools: Start, Pause, Resume, Stop & Mic" else "Enable switch above to show widget",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // Quick Audio Mode Switcher
+            StudioSectionHeader(title = "Quick Audio Mode")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                QuickModeTile(
+                    title = "YouTuber",
+                    subtitle = "Game 100%\nMic 40%",
+                    icon = Icons.Rounded.SportsEsports,
+                    selected = settings.audioPreset == AudioPreset.YOUTUBER,
+                    accentColor = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("quick_mode_youtuber"),
+                    onClick = {
+                        onUpdateSettings(
+                            settings.copy(
+                                audioPreset = AudioPreset.YOUTUBER,
+                                micVolume = 0.4f,
+                                internalAudioVolume = 1.0f,
+                                audioSource = AudioSourceMode.MIC_AND_INTERNAL
+                            )
+                        )
+                    }
+                )
+                QuickModeTile(
+                    title = "Streamer",
+                    subtitle = "Game 80%\nMic 80%",
+                    icon = Icons.Rounded.LiveTv,
+                    selected = settings.audioPreset == AudioPreset.STREAMER,
+                    accentColor = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("quick_mode_streamer"),
+                    onClick = {
+                        onUpdateSettings(
+                            settings.copy(
+                                audioPreset = AudioPreset.STREAMER,
+                                micVolume = 0.8f,
+                                internalAudioVolume = 0.8f,
+                                audioSource = AudioSourceMode.MIC_AND_INTERNAL
+                            )
+                        )
+                    }
+                )
+                QuickModeTile(
+                    title = "Custom",
+                    subtitle = "Game ${(settings.internalAudioVolume * 100).toInt()}%\nMic ${(settings.micVolume * 100).toInt()}%",
+                    icon = Icons.Rounded.Tune,
+                    selected = settings.audioPreset == AudioPreset.CUSTOM,
+                    accentColor = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("quick_mode_custom"),
+                    onClick = onNavigateToMixer
+                )
+            }
+
+            // Studio Tools Shortcuts
+            StudioSectionHeader(title = "Studio Tools")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                StudioCard(
+                    onClick = onNavigateToMixer,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("shortcut_mixer")
+                ) {
+                    IconBadge(
+                        icon = Icons.Rounded.GraphicEq,
+                        tint = MaterialTheme.colorScheme.primary,
+                        containerColor = MaterialTheme.colorScheme.primaryContainer
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Audio Mixer",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Mic ${(settings.micVolume * 100).toInt()}% · Game ${(settings.internalAudioVolume * 100).toInt()}%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                StudioCard(
+                    onClick = onNavigateToMicFilters,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("shortcut_mic_filter")
+                ) {
+                    IconBadge(
+                        icon = Icons.Rounded.Tune,
+                        tint = MaterialTheme.colorScheme.tertiary,
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Microphone Filter",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "$activeFilterCount filters active · EQ",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            // Compact Gallery summary card
+            StudioCard(
+                onClick = onNavigateToRecordings,
+                modifier = Modifier.testTag("shortcut_gallery")
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconBadge(
+                            icon = Icons.Rounded.Videocam,
+                            tint = MaterialTheme.colorScheme.secondary,
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer
+                        )
+                        Column {
+                            Text(
+                                text = "Saved Recordings",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = when (recordingCount) {
+                                    0 -> "No captures yet — start your first video"
+                                    1 -> "1 recording ready to watch & share"
+                                    else -> "$recordingCount recordings ready to watch & share"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    SpecPill(
+                        label = "$recordingCount",
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun QuickModeTile(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    selected: Boolean,
+    accentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        color = if (selected) accentColor.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) accentColor else MaterialTheme.colorScheme.outlineVariant
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (selected) accentColor.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceVariant),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = title,
+                    tint = if (selected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
+                maxLines = 1
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = MonoFontFamily,
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp
+                ),
+                color = if (selected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+private fun formatElapsed(seconds: Long): String {
+    val hrs = seconds / 3600
+    val mins = (seconds % 3600) / 60
+    val secs = seconds % 60
+    return if (hrs > 0) {
+        String.format(Locale.US, "%02d:%02d:%02d", hrs, mins, secs)
+    } else {
+        String.format(Locale.US, "%02d:%02d", mins, secs)
+    }
+}
