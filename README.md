@@ -27,6 +27,7 @@ A high-performance Android gaming screen recorder built with Kotlin, Jetpack Com
 
 - **Floating Gaming HUD Control Widget**
   - Automatically displays a compact, translucent, draggable floating control pill when the app opens (requires the *Display over other apps* permission).
+  - Shows a live recording session timer (`00:00` / `HH:MM:SS`) right on the floating pill while recording or paused.
   - Quick controls right over any app or game: **START**, **PAUSE**, **RESUME**, **STOP**, close (**✕** when idle), and live **MIC ON / MUTED** toggle synced with the Audio Mixer.
   - Ongoing foreground notification with **Pause / Resume** and **Stop** actions.
 

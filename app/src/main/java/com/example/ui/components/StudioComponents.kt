@@ -197,6 +197,7 @@ fun FloatingWidgetPreviewPill(
     isMicMuted: Boolean,
     isRecording: Boolean = false,
     isPaused: Boolean = false,
+    elapsedSeconds: Long = 0L,
     onToggleMic: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true
@@ -254,6 +255,38 @@ fun FloatingWidgetPreviewPill(
                 fontWeight = FontWeight.Bold,
                 fontSize = 10.sp,
                 color = Color.White
+            )
+        }
+
+        // Session timer badge (shown live during recording, or 00:00 preview cue)
+        val hrs = elapsedSeconds / 3600L
+        val mins = (elapsedSeconds % 3600L) / 60L
+        val secs = elapsedSeconds % 60L
+        val formattedTime = if (hrs > 0L) {
+            java.lang.String.format(java.util.Locale.US, "%02d:%02d:%02d", hrs, mins, secs)
+        } else {
+            java.lang.String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+        }
+        val timerAccent = when {
+            !isRecording -> MaterialTheme.colorScheme.onSurfaceVariant
+            isPaused -> MaterialTheme.colorScheme.tertiary
+            else -> MaterialTheme.colorScheme.error
+        }
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = if (isRecording) timerAccent.copy(alpha = 0.16f * alpha) else MaterialTheme.colorScheme.surface.copy(alpha = 0.65f * alpha),
+            border = BorderStroke(
+                width = 1.dp,
+                color = timerAccent.copy(alpha = (if (isRecording) 0.55f else 0.25f) * alpha)
+            )
+        ) {
+            Text(
+                text = formattedTime,
+                fontFamily = MonoFontFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.sp,
+                color = if (isRecording) timerAccent else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha),
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
             )
         }
 

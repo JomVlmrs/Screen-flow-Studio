@@ -116,19 +116,8 @@ fun HomeScreen(
     onNavigateToSettings: () -> Unit,
     contentPadding: PaddingValues = PaddingValues(0.dp)
 ) {
-    var elapsedSeconds by remember { mutableLongStateOf(0L) }
+    val elapsedSeconds by ScreenRecordService.elapsedSecondsFlow.collectAsState()
     val isMicMuted by ScreenRecordService.isMicMutedFlow.collectAsState()
-
-    LaunchedEffect(isRecording, isPaused) {
-        if (!isRecording) {
-            elapsedSeconds = 0L
-        } else if (!isPaused) {
-            while (true) {
-                delay(1000L)
-                elapsedSeconds++
-            }
-        }
-    }
 
     val pulseTransition = rememberInfiniteTransition(label = "rec_pulse")
     val ringScale by pulseTransition.animateFloat(
@@ -783,11 +772,12 @@ fun HomeScreen(
                             isMicMuted = isMicMuted,
                             isRecording = isRecording,
                             isPaused = isPaused,
+                            elapsedSeconds = elapsedSeconds,
                             onToggleMic = { ScreenRecordService.setMicMuted(context, !isMicMuted) },
                             enabled = settings.showFloatingWidget
                         )
                         Text(
-                            text = if (settings.showFloatingWidget) "Tools: Start, Pause, Resume, Stop & Mic" else "Enable switch above to show widget",
+                            text = if (settings.showFloatingWidget) "Tools: Timer, Start, Pause, Resume, Stop & Mic" else "Enable switch above to show widget",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

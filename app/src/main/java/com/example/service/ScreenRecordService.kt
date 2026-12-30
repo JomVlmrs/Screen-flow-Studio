@@ -65,9 +65,24 @@ class ScreenRecordService : Service() {
     private var activeTempFile: File? = null
     private var activeFinalFile: File? = null
     private var recordingStartElapsedMs = 0L
+    private var accumulatedRecordingMs = 0L
+    private var activeSegmentStartMs = 0L
     private var recordingWakeLock: PowerManager.WakeLock? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val timerTicker = object : Runnable {
+        override fun run() {
+            if (!isRecording || isPaused) return
+            val elapsedMs = accumulatedRecordingMs +
+                (SystemClock.elapsedRealtime() - activeSegmentStartMs).coerceAtLeast(0L)
+            val secs = elapsedMs / 1000L
+            if (_elapsedSecondsFlow.value != secs) {
+                _elapsedSecondsFlow.value = secs
+                timerTextView?.text = formatElapsedTime(secs)
+            }
+            mainHandler.postDelayed(this, 250L)
+        }
+    }
     private val storageWatchdog = object : Runnable {
         override fun run() {
             if (!isRecording) return
@@ -98,9 +113,10 @@ class ScreenRecordService : Service() {
     private var floatingParams: WindowManager.LayoutParams? = null
     private var isFloatingWidgetVisible = false
 
-    // Floating widget tool buttons (updated in place for Start, Pause, Resume, Stop + Mic toggle)
+    // Floating widget tool buttons (updated in place for Timer, Start, Pause, Resume, Stop + Mic toggle)
     private var micToggleView: TextView? = null
     private var statusDotView: View? = null
+    private var timerTextView: TextView? = null
     private var startBtnView: TextView? = null
     private var pauseResumeBtnView: TextView? = null
     private var stopCloseBtnView: TextView? = null
@@ -155,6 +171,9 @@ class ScreenRecordService : Service() {
 
         private val _isPausedFlow = MutableStateFlow(false)
         val isPausedFlow: StateFlow<Boolean> = _isPausedFlow.asStateFlow()
+
+        private val _elapsedSecondsFlow = MutableStateFlow(0L)
+        val elapsedSecondsFlow: StateFlow<Long> = _elapsedSecondsFlow.asStateFlow()
 
         private val _isMicMutedFlow = MutableStateFlow(false)
         val isMicMutedFlow: StateFlow<Boolean> = _isMicMutedFlow.asStateFlow()
@@ -469,9 +488,14 @@ class ScreenRecordService : Service() {
                     }
                     isRecording = true
                     isPaused = false
+                    accumulatedRecordingMs = 0L
+                    activeSegmentStartMs = SystemClock.elapsedRealtime()
+                    _elapsedSecondsFlow.value = 0L
                     _isRecordingFlow.value = true
                     _isPausedFlow.value = false
                     acquireRecordingWakeLock()
+                    mainHandler.removeCallbacks(timerTicker)
+                    mainHandler.postDelayed(timerTicker, 250L)
                     mainHandler.removeCallbacks(storageWatchdog)
                     mainHandler.postDelayed(storageWatchdog, 3_000L)
                     updateNotification()
@@ -549,11 +573,16 @@ class ScreenRecordService : Service() {
 
             mediaRecorder?.start()
             recordingStartElapsedMs = SystemClock.elapsedRealtime()
+            accumulatedRecordingMs = 0L
+            activeSegmentStartMs = SystemClock.elapsedRealtime()
+            _elapsedSecondsFlow.value = 0L
             isRecording = true
             isPaused = false
             _isRecordingFlow.value = true
             _isPausedFlow.value = false
             acquireRecordingWakeLock()
+            mainHandler.removeCallbacks(timerTicker)
+            mainHandler.postDelayed(timerTicker, 250L)
             mainHandler.removeCallbacks(storageWatchdog)
             mainHandler.postDelayed(storageWatchdog, 3_000L)
             applyMicMute(_isMicMutedFlow.value)
@@ -576,6 +605,9 @@ class ScreenRecordService : Service() {
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 mediaRecorder?.pause()
             }
+            accumulatedRecordingMs += (SystemClock.elapsedRealtime() - activeSegmentStartMs).coerceAtLeast(0L)
+            mainHandler.removeCallbacks(timerTicker)
+            _elapsedSecondsFlow.value = accumulatedRecordingMs / 1000L
             isPaused = true
             _isPausedFlow.value = true
             updateNotification()
@@ -594,8 +626,11 @@ class ScreenRecordService : Service() {
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 mediaRecorder?.resume()
             }
+            activeSegmentStartMs = SystemClock.elapsedRealtime()
             isPaused = false
             _isPausedFlow.value = false
+            mainHandler.removeCallbacks(timerTicker)
+            mainHandler.postDelayed(timerTicker, 250L)
             applyMicMute(_isMicMutedFlow.value)
             updateNotification()
             updateFloatingWidgetAppearance()
@@ -621,6 +656,7 @@ class ScreenRecordService : Service() {
     private fun releaseRecordingResources(reasonMessage: String? = null) {
         if (isStoppingRecording) return
         isStoppingRecording = true
+        mainHandler.removeCallbacks(timerTicker)
         mainHandler.removeCallbacks(storageWatchdog)
 
         val tempToFinalize = activeTempFile
@@ -712,8 +748,11 @@ class ScreenRecordService : Service() {
             activeTempFile = null
             activeFinalFile = null
             recordingStartElapsedMs = 0L
+            accumulatedRecordingMs = 0L
+            activeSegmentStartMs = 0L
             isRecording = false
             isPaused = false
+            _elapsedSecondsFlow.value = 0L
             _isRecordingFlow.value = false
             _isPausedFlow.value = false
             _liveMicDbFlow.value = -60f to -60f
@@ -847,6 +886,17 @@ class ScreenRecordService : Service() {
             }
             statusDotView = statusDot
 
+            // 2b. Live Session Timer (00:00 / HH:MM:SS) visible during recording & pause
+            val timerText = TextView(this).apply {
+                text = formatElapsedTime(_elapsedSecondsFlow.value)
+                setTextColor(0xFFF8FAFC.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                layoutParams = spacerMargin(2)
+            }
+            timerTextView = timerText
+
             // 3. START tool button (visible when idle)
             val startBtn = TextView(this).apply {
                 text = "START"
@@ -873,7 +923,7 @@ class ScreenRecordService : Service() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
                 typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
                 setPadding(dp(11), dp(8), dp(11), dp(8))
-                layoutParams = spacerMargin(4)
+                layoutParams = spacerMargin(6)
                 setOnClickListener {
                     if (isRecording) {
                         if (isPaused) {
@@ -907,6 +957,7 @@ class ScreenRecordService : Service() {
 
             container.addView(micToggle)
             container.addView(statusDot)
+            container.addView(timerText)
             container.addView(startBtn)
             container.addView(pauseResumeBtn)
             container.addView(stopCloseBtn)
@@ -981,9 +1032,21 @@ class ScreenRecordService : Service() {
         updateFloatingWidgetAppearance()
     }
 
+    private fun formatElapsedTime(seconds: Long): String {
+        val hrs = seconds / 3600L
+        val mins = (seconds % 3600L) / 60L
+        val secs = seconds % 60L
+        return if (hrs > 0L) {
+            String.format(Locale.US, "%02d:%02d:%02d", hrs, mins, secs)
+        } else {
+            String.format(Locale.US, "%02d:%02d", mins, secs)
+        }
+    }
+
     private fun updateFloatingWidgetAppearance() {
         val micToggle = micToggleView ?: return
         val statusDot = statusDotView ?: return
+        val timerText = timerTextView ?: return
         val startBtn = startBtnView ?: return
         val pauseResumeBtn = pauseResumeBtnView ?: return
         val stopCloseBtn = stopCloseBtnView ?: return
@@ -1006,9 +1069,10 @@ class ScreenRecordService : Service() {
             micToggle.background = pillDrawable(0xFF16A34A.toInt())
         }
 
-        // Start / Pause / Resume / Stop states
+        // Timer + Start / Pause / Resume / Stop states
         if (!isRecording) {
             statusDot.background = pillDrawable(0xFF38BDF8.toInt())
+            timerText.visibility = View.GONE
             startBtn.visibility = View.VISIBLE
             pauseResumeBtn.visibility = View.GONE
             stopCloseBtn.text = "✕"
@@ -1016,6 +1080,10 @@ class ScreenRecordService : Service() {
             stopCloseBtn.background = pillDrawable(0xFF232938.toInt(), 0xFF3A4358.toInt(), 1)
         } else if (isPaused) {
             statusDot.background = pillDrawable(0xFFF59E0B.toInt())
+            timerText.visibility = View.VISIBLE
+            timerText.text = formatElapsedTime(_elapsedSecondsFlow.value)
+            timerText.setTextColor(0xFFFBBF24.toInt())
+            timerText.background = pillDrawable(0xFF29200C.toInt(), 0x66F59E0B.toInt(), 1)
             startBtn.visibility = View.GONE
             pauseResumeBtn.visibility = View.VISIBLE
             pauseResumeBtn.text = "RESUME"
@@ -1026,6 +1094,10 @@ class ScreenRecordService : Service() {
             stopCloseBtn.background = pillDrawable(0xFF3B1218.toInt(), 0xFFEF4444.toInt(), 1)
         } else {
             statusDot.background = pillDrawable(0xFFEF4444.toInt())
+            timerText.visibility = View.VISIBLE
+            timerText.text = formatElapsedTime(_elapsedSecondsFlow.value)
+            timerText.setTextColor(0xFFF8FAFC.toInt())
+            timerText.background = pillDrawable(0xFF2B1218.toInt(), 0x66EF4444.toInt(), 1)
             startBtn.visibility = View.GONE
             pauseResumeBtn.visibility = View.VISIBLE
             pauseResumeBtn.text = "PAUSE"
@@ -1049,6 +1121,7 @@ class ScreenRecordService : Service() {
         floatingParams = null
         micToggleView = null
         statusDotView = null
+        timerTextView = null
         startBtnView = null
         pauseResumeBtnView = null
         stopCloseBtnView = null
@@ -1067,6 +1140,7 @@ class ScreenRecordService : Service() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(timerTicker)
         mainHandler.removeCallbacks(storageWatchdog)
         releaseRecordingResources()
         releaseRecordingWakeLock()
