@@ -6,6 +6,10 @@ An Android screen recorder built with Kotlin, Jetpack Compose, and Material 3. D
 
 ## Features
 
+- **Built for Mobile Gaming**
+  - **Capture Orientation**: Switch between **Landscape 16:9** (default for games), **Portrait 9:16** (vertical games & shorts), and **Auto Detect** with guaranteed even H.264 encoder dimensions.
+  - **Game Performance Profiles**: One-tap switching between **Eco 30** (720p · 30 FPS · 5 Mbps), **Balanced** (720p · 60 FPS · 8 Mbps), **Esports 60** (1080p · 60 FPS · 12 Mbps), and **Ultra HD** (1080p · 60 FPS · 16 Mbps).
+  - **Match Readiness Strip**: Live free device storage readout and floating overlay HUD status right on the main screen.
 - **Screen Recording with Floating Control Widget**
   - Automatically displays a draggable floating control pill when the app opens (requires the *Display over other apps* permission).
   - Quick controls right over any app or game: **START**, **PAUSE**, **RESUME**, **STOP**, close (**✕** when idle), and live **MIC ON / MUTED** toggle.

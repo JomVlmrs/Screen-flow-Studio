@@ -122,17 +122,7 @@ fun AudioMixerScreen(
     val context = LocalContext.current
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     var refreshKey by remember { mutableIntStateOf(0) }
-    val serviceMicMuted by ScreenRecordService.isMicMutedFlow.collectAsState()
-    val isWidgetVisible by ScreenRecordService.isWidgetVisibleFlow.collectAsState()
-    var isMicMuted by remember { mutableStateOf(audioManager.isMicrophoneMute) }
-
-    LaunchedEffect(serviceMicMuted, isWidgetVisible) {
-        if (isWidgetVisible || ScreenRecordService.isServiceRunning) {
-            isMicMuted = serviceMicMuted
-        } else {
-            isMicMuted = audioManager.isMicrophoneMute
-        }
-    }
+    val isMicMuted by ScreenRecordService.isMicMutedFlow.collectAsState()
 
     // Automatically refresh microphone list when USB, 3.5mm, or Bluetooth mics are plugged/unplugged
     DisposableEffect(audioManager) {
@@ -171,21 +161,7 @@ fun AudioMixerScreen(
     }
 
     val setMicMuted: (Boolean) -> Unit = { muted ->
-        isMicMuted = muted
-        try {
-            audioManager.isMicrophoneMute = muted
-        } catch (_: Exception) {
-        }
-        if (ScreenRecordService.isWidgetVisibleFlow.value || ScreenRecordService.isServiceRunning) {
-            try {
-                val intent = Intent(context, ScreenRecordService::class.java).apply {
-                    action = ScreenRecordService.ACTION_SET_MIC_MUTED
-                    putExtra(ScreenRecordService.EXTRA_MIC_MUTED, muted)
-                }
-                context.startService(intent)
-            } catch (_: Exception) {
-            }
-        }
+        ScreenRecordService.setMicMuted(context, muted)
     }
 
     val safeMicVol = settings.micVolume.coerceIn(0f, 1f)

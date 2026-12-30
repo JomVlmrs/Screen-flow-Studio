@@ -1,5 +1,8 @@
 package com.example.ui.home
 
+import android.os.Environment
+import android.os.StatFs
+import android.provider.Settings
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -21,6 +24,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -34,8 +38,12 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material.icons.rounded.StayCurrentLandscape
+import androidx.compose.material.icons.rounded.StayCurrentPortrait
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Widgets
@@ -54,9 +62,9 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -66,13 +74,17 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.AudioPreset
 import com.example.data.AudioSourceMode
+import com.example.data.CaptureOrientation
+import com.example.data.GameProfile
 import com.example.data.RecorderSettings
+import com.example.service.ScreenRecordService
 import com.example.ui.components.FloatingWidgetPreviewPill
 import com.example.ui.components.IconBadge
 import com.example.ui.components.SpecPill
@@ -101,7 +113,7 @@ fun HomeScreen(
     contentPadding: PaddingValues = PaddingValues(0.dp)
 ) {
     var elapsedSeconds by remember { mutableLongStateOf(0L) }
-    var previewMicMuted by remember { mutableStateOf(false) }
+    val isMicMuted by ScreenRecordService.isMicMutedFlow.collectAsState()
 
     LaunchedEffect(isRecording, isPaused) {
         if (!isRecording) {
@@ -140,7 +152,21 @@ fun HomeScreen(
         label = "hero_accent"
     )
 
-    val resolutionLabel = when (settings.resolutionWidth) {
+    val context = LocalContext.current
+    val freeStorageGb = remember(recordingCount) {
+        try {
+            val dir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir
+            val stat = StatFs(dir.path)
+            stat.availableBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+        } catch (_: Exception) {
+            -1.0
+        }
+    }
+    val overlayReady = remember(settings.showFloatingWidget, isRecording) {
+        Settings.canDrawOverlays(context)
+    }
+
+    val resolutionLabel = when (minOf(settings.resolutionWidth, settings.resolutionHeight)) {
         1080 -> "1080p"
         720 -> "720p"
         else -> "480p"
@@ -181,7 +207,7 @@ fun HomeScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Videocam,
+                                imageVector = Icons.Rounded.SportsEsports,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onPrimary,
                                 modifier = Modifier.size(20.dp)
@@ -194,7 +220,7 @@ fun HomeScreen(
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             Text(
-                                text = if (isRecording) "Recording live" else "Studio ready",
+                                text = if (isRecording) "Recording gameplay" else "Game capture ready",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (isRecording) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -269,6 +295,7 @@ fun HomeScreen(
                             SpecPill(label = resolutionLabel)
                             SpecPill(label = "${settings.frameRate} FPS")
                             SpecPill(label = "${settings.bitrateMbps} Mbps")
+                            SpecPill(label = settings.captureOrientation.shortLabel)
                         }
 
                         // Pulsing tactile record button
@@ -427,10 +454,237 @@ fun HomeScreen(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "Start Screen Recording",
+                                    text = "Start Game Recording",
                                     style = MaterialTheme.typography.labelLarge
                                 )
                             }
+                        }
+
+                        // Compact Orientation Toggle inside Hero Console
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(
+                                Triple(CaptureOrientation.LANDSCAPE, "16:9 Game", Icons.Rounded.StayCurrentLandscape),
+                                Triple(CaptureOrientation.PORTRAIT, "9:16 Vertical", Icons.Rounded.StayCurrentPortrait),
+                                Triple(CaptureOrientation.AUTO, "Auto", Icons.Rounded.ScreenRotation)
+                            ).forEach { (orientation, label, icon) ->
+                                val selected = settings.captureOrientation == orientation
+                                Surface(
+                                    onClick = {
+                                        val longEdge = maxOf(settings.resolutionWidth, settings.resolutionHeight)
+                                        val shortEdge = minOf(settings.resolutionWidth, settings.resolutionHeight)
+                                        val nextW = if (orientation == CaptureOrientation.PORTRAIT) shortEdge else longEdge
+                                        val nextH = if (orientation == CaptureOrientation.PORTRAIT) longEdge else shortEdge
+                                        onUpdateSettings(
+                                            settings.copy(
+                                                captureOrientation = orientation,
+                                                resolutionWidth = nextW,
+                                                resolutionHeight = nextH
+                                            )
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("orientation_${orientation.name.lowercase()}"),
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                                    },
+                                    border = BorderStroke(
+                                        width = 1.dp,
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                                        } else {
+                                            MaterialTheme.colorScheme.outlineVariant
+                                        }
+                                    )
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = label,
+                                            tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Match Readiness live hardware strip (real free storage & overlay state)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                val lowStorage = freeStorageGb in 0.0..2.0
+                Surface(
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (lowStorage) MaterialTheme.colorScheme.error.copy(alpha = 0.55f)
+                        else MaterialTheme.colorScheme.outlineVariant
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Storage,
+                            contentDescription = null,
+                            tint = if (lowStorage) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "Free Storage",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = if (freeStorageGb >= 0.0) {
+                                    String.format(Locale.US, "%.1f GB", freeStorageGb)
+                                } else {
+                                    "Ready"
+                                },
+                                style = MaterialTheme.typography.titleSmall.copy(fontFamily = MonoFontFamily),
+                                color = if (lowStorage) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Widgets,
+                            contentDescription = null,
+                            tint = if (overlayReady && settings.showFloatingWidget) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "Overlay HUD",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = when {
+                                    !settings.showFloatingWidget -> "Hidden"
+                                    overlayReady -> "Ready"
+                                    else -> "Allow"
+                                },
+                                style = MaterialTheme.typography.titleSmall.copy(fontFamily = MonoFontFamily),
+                                color = when {
+                                    !settings.showFloatingWidget -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    overlayReady -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.tertiary
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Game Performance Profiles
+            StudioSectionHeader(
+                title = "Game Performance",
+                trailing = {
+                    SpecPill(label = settings.gameProfile.label)
+                }
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                GameProfile.entries.forEach { profile ->
+                    val selected = settings.gameProfile == profile
+                    val accentColor = when (profile) {
+                        GameProfile.ECO -> MaterialTheme.colorScheme.secondary
+                        GameProfile.BALANCED -> MaterialTheme.colorScheme.primary
+                        GameProfile.ESPORTS -> MaterialTheme.colorScheme.tertiary
+                        GameProfile.ULTRA -> MaterialTheme.colorScheme.error
+                    }
+                    Surface(
+                        onClick = {
+                            val isPortrait = settings.captureOrientation == CaptureOrientation.PORTRAIT
+                            onUpdateSettings(
+                                settings.copy(
+                                    gameProfile = profile,
+                                    resolutionWidth = if (isPortrait) profile.shortEdge else profile.longEdge,
+                                    resolutionHeight = if (isPortrait) profile.longEdge else profile.shortEdge,
+                                    frameRate = profile.fps,
+                                    bitrateMbps = profile.bitrateMbps
+                                )
+                            )
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("game_profile_${profile.name.lowercase()}"),
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (selected) accentColor.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            width = if (selected) 1.5.dp else 1.dp,
+                            color = if (selected) accentColor else MaterialTheme.colorScheme.outlineVariant
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = profile.shortLabel,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (selected) accentColor else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = "${profile.shortEdge}p",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = "${profile.fps}fps",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFamily = MonoFontFamily,
+                                    fontSize = 10.sp
+                                ),
+                                color = if (selected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
                         }
                     }
                 }
@@ -492,10 +746,10 @@ fun HomeScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         FloatingWidgetPreviewPill(
-                            isMicMuted = previewMicMuted,
+                            isMicMuted = isMicMuted,
                             isRecording = isRecording,
                             isPaused = isPaused,
-                            onToggleMic = { previewMicMuted = !previewMicMuted },
+                            onToggleMic = { ScreenRecordService.setMicMuted(context, !isMicMuted) },
                             enabled = settings.showFloatingWidget
                         )
                         Text(

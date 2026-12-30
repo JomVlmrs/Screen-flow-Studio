@@ -6,6 +6,8 @@ import android.util.DisplayMetrics
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AudioSourceMode
+import com.example.data.CaptureOrientation
+import com.example.data.GameProfile
 import com.example.data.RecorderSettings
 import com.example.data.RecordingItem
 import com.example.data.RecordingsRepository
@@ -57,21 +59,41 @@ class RecorderViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun optimizeForDevice(displayMetrics: DisplayMetrics) {
-        val height = displayMetrics.heightPixels
-        val width = displayMetrics.widthPixels
+        val longEdgePx = maxOf(displayMetrics.heightPixels, displayMetrics.widthPixels)
+        val shortEdgePx = minOf(displayMetrics.heightPixels, displayMetrics.widthPixels)
         val sdkInt = Build.VERSION.SDK_INT
         val manufacturer = Build.MANUFACTURER.lowercase()
 
-        // Intelligent optimization based on Android version and device brand/manufacturer
-        val isFlagship = sdkInt >= 31 && (manufacturer.contains("samsung") || manufacturer.contains("google") || manufacturer.contains("oneplus") || manufacturer.contains("xiaomi"))
-        val isHighEnd = height >= 1920 && width >= 1080
+        // Intelligent gaming optimization based on Android version, device brand, and display
+        val isFlagship = sdkInt >= 31 && (
+            manufacturer.contains("samsung") ||
+                manufacturer.contains("google") ||
+                manufacturer.contains("oneplus") ||
+                manufacturer.contains("xiaomi") ||
+                manufacturer.contains("asus") ||
+                manufacturer.contains("redmagic")
+            )
+        val isHighEnd = longEdgePx >= 1920 && shortEdgePx >= 1080
+        val recommendedProfile = when {
+            isFlagship -> GameProfile.ESPORTS
+            isHighEnd -> GameProfile.BALANCED
+            else -> GameProfile.ECO
+        }
 
         _settings.update { current ->
+            val useLandscape = when (current.captureOrientation) {
+                CaptureOrientation.LANDSCAPE -> true
+                CaptureOrientation.PORTRAIT -> false
+                CaptureOrientation.AUTO -> displayMetrics.widthPixels >= displayMetrics.heightPixels
+            }
+            val w = if (useLandscape) recommendedProfile.longEdge else recommendedProfile.shortEdge
+            val h = if (useLandscape) recommendedProfile.shortEdge else recommendedProfile.longEdge
             current.copy(
-                resolutionWidth = if (isHighEnd) 1080 else 720,
-                resolutionHeight = if (isHighEnd) 1920 else 1280,
-                frameRate = if (isFlagship || isHighEnd) 60 else 30,
-                bitrateMbps = if (isFlagship) 12 else if (isHighEnd) 10 else 6
+                resolutionWidth = w,
+                resolutionHeight = h,
+                frameRate = recommendedProfile.fps,
+                bitrateMbps = if (isFlagship) 12 else if (isHighEnd) 10 else 5,
+                gameProfile = recommendedProfile
             )
         }
     }

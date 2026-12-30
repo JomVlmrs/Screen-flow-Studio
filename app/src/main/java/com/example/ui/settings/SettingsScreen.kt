@@ -31,7 +31,9 @@ import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.Widgets
@@ -65,6 +67,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.data.CaptureOrientation
+import com.example.data.GameProfile
 import com.example.data.RecorderSettings
 import com.example.ui.components.IconBadge
 import com.example.ui.components.SpecPill
@@ -106,7 +110,7 @@ fun SettingsScreen(
             title = { Text("Device Optimized", style = MaterialTheme.typography.titleLarge) },
             text = {
                 Text(
-                    text = "Calibrated for $deviceBrand $deviceModel running $androidLabel:\n\n• Resolution: ${settings.resolutionWidth}×${settings.resolutionHeight}\n• Frame Rate: ${settings.frameRate} FPS\n• Bitrate: ${settings.bitrateMbps} Mbps",
+                    text = "Calibrated for $deviceBrand $deviceModel running $androidLabel:\n\n• Profile: ${settings.gameProfile.label}\n• Orientation: ${settings.captureOrientation.label}\n• Resolution: ${settings.resolutionWidth}×${settings.resolutionHeight}\n• Frame Rate: ${settings.frameRate} FPS\n• Bitrate: ${settings.bitrateMbps} Mbps",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -250,10 +254,116 @@ fun SettingsScreen(
                 }
             }
 
-            StudioSectionHeader(title = "Video Output")
+            StudioSectionHeader(title = "Gaming Video Output")
 
-            // Resolution Chip Card
+            // Game Profile & Orientation Card
             StudioCard {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SportsEsports,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "Game Performance Profile",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SpecPill(label = settings.gameProfile.shortLabel)
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    GameProfile.entries.forEach { profile ->
+                        val selected = settings.gameProfile == profile
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                val isPortrait = settings.captureOrientation == CaptureOrientation.PORTRAIT
+                                onUpdateSettings(
+                                    settings.copy(
+                                        gameProfile = profile,
+                                        resolutionWidth = if (isPortrait) profile.shortEdge else profile.longEdge,
+                                        resolutionHeight = if (isPortrait) profile.longEdge else profile.shortEdge,
+                                        frameRate = profile.fps,
+                                        bitrateMbps = profile.bitrateMbps
+                                    )
+                                )
+                            },
+                            label = { Text(profile.label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        )
+                    }
+                }
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 14.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ScreenRotation,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "Capture Orientation",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    SpecPill(label = settings.captureOrientation.shortLabel)
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CaptureOrientation.entries.forEach { orientation ->
+                        val selected = settings.captureOrientation == orientation
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                val longEdge = maxOf(settings.resolutionWidth, settings.resolutionHeight)
+                                val shortEdge = minOf(settings.resolutionWidth, settings.resolutionHeight)
+                                val nextW = if (orientation == CaptureOrientation.PORTRAIT) shortEdge else longEdge
+                                val nextH = if (orientation == CaptureOrientation.PORTRAIT) longEdge else shortEdge
+                                onUpdateSettings(
+                                    settings.copy(
+                                        captureOrientation = orientation,
+                                        resolutionWidth = nextW,
+                                        resolutionHeight = nextH
+                                    )
+                                )
+                            },
+                            label = { Text(orientation.label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        )
+                    }
+                }
+
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 14.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
+
+                // Resolution Chip Card
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -272,21 +382,24 @@ fun SettingsScreen(
                     SpecPill(label = "${settings.resolutionWidth}×${settings.resolutionHeight}")
                 }
                 Spacer(modifier = Modifier.height(10.dp))
+                val isPortrait = settings.captureOrientation == CaptureOrientation.PORTRAIT
                 val resolutions = listOf(
-                    Triple(1080, 1920, "1080p FHD"),
-                    Triple(720, 1280, "720p HD"),
-                    Triple(480, 854, "480p SD")
+                    Triple(1920, 1080, "1080p FHD"),
+                    Triple(1280, 720, "720p HD"),
+                    Triple(854, 480, "480p SD")
                 )
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    resolutions.forEach { (w, h, label) ->
-                        val selected = settings.resolutionWidth == w && settings.resolutionHeight == h
+                    resolutions.forEach { (longEdge, shortEdge, label) ->
+                        val targetW = if (isPortrait) shortEdge else longEdge
+                        val targetH = if (isPortrait) longEdge else shortEdge
+                        val selected = minOf(settings.resolutionWidth, settings.resolutionHeight) == shortEdge
                         FilterChip(
                             selected = selected,
                             onClick = {
-                                onUpdateSettings(settings.copy(resolutionWidth = w, resolutionHeight = h))
+                                onUpdateSettings(settings.copy(resolutionWidth = targetW, resolutionHeight = targetH))
                             },
                             label = { Text(label) },
                             colors = FilterChipDefaults.filterChipColors(
@@ -366,7 +479,7 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    listOf(12, 10, 8, 5, 3).forEach { mbps ->
+                    listOf(16, 12, 10, 8, 5, 3).forEach { mbps ->
                         FilterChip(
                             selected = settings.bitrateMbps == mbps,
                             onClick = { onUpdateSettings(settings.copy(bitrateMbps = mbps)) },

@@ -67,6 +67,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.data.AudioSourceMode
+import com.example.data.CaptureOrientation
 import com.example.data.RecorderSettings
 import com.example.service.ScreenRecordService
 import com.example.ui.filters.MicFiltersScreen
@@ -145,12 +146,25 @@ class MainActivity : ComponentActivity() {
         viewModel: RecorderViewModel
     ) {
         val metrics = resources.displayMetrics
+        val shortEdge = minOf(settings.resolutionWidth, settings.resolutionHeight).let {
+            if (it % 2 == 0) it else it - 1
+        }
+        val longEdge = maxOf(settings.resolutionWidth, settings.resolutionHeight).let {
+            if (it % 2 == 0) it else it - 1
+        }
+        val useLandscape = when (settings.captureOrientation) {
+            CaptureOrientation.LANDSCAPE -> true
+            CaptureOrientation.PORTRAIT -> false
+            CaptureOrientation.AUTO -> metrics.widthPixels >= metrics.heightPixels
+        }
+        val outWidth = if (useLandscape) longEdge else shortEdge
+        val outHeight = if (useLandscape) shortEdge else longEdge
         val serviceIntent = Intent(this, ScreenRecordService::class.java).apply {
             action = ScreenRecordService.ACTION_START
             putExtra(ScreenRecordService.EXTRA_RESULT_CODE, resultCode)
             putExtra(ScreenRecordService.EXTRA_RESULT_DATA, resultData)
-            putExtra(ScreenRecordService.EXTRA_WIDTH, settings.resolutionWidth)
-            putExtra(ScreenRecordService.EXTRA_HEIGHT, settings.resolutionHeight)
+            putExtra(ScreenRecordService.EXTRA_WIDTH, outWidth)
+            putExtra(ScreenRecordService.EXTRA_HEIGHT, outHeight)
             putExtra(ScreenRecordService.EXTRA_DENSITY, metrics.densityDpi)
             putExtra(ScreenRecordService.EXTRA_BITRATE, settings.bitrateMbps * 1000 * 1000)
             putExtra(ScreenRecordService.EXTRA_FRAMERATE, settings.frameRate)

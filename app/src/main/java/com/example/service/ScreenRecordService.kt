@@ -132,14 +132,38 @@ class ScreenRecordService : Service() {
 
         var isServiceRunning = false
             private set
+
+        /**
+         * Single source of truth for microphone mute across Mixer, Home preview,
+         * LiveMicMonitor, and the floating gaming HUD widget. Never lets unreliable
+         * AudioManager.isMicrophoneMute queries silently flip mute back to unmuted.
+         */
+        fun setMicMuted(context: Context, muted: Boolean) {
+            _isMicMutedFlow.value = muted
+            try {
+                val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                audioManager.isMicrophoneMute = muted
+            } catch (e: Exception) {
+                Log.w("ScreenRecordService", "Could not update AudioManager mute flag", e)
+            }
+            if (isWidgetVisibleFlow.value || isServiceRunning) {
+                try {
+                    val intent = Intent(context, ScreenRecordService::class.java).apply {
+                        action = ACTION_SET_MIC_MUTED
+                        putExtra(EXTRA_MIC_MUTED, muted)
+                    }
+                    context.startService(intent)
+                } catch (e: Exception) {
+                    Log.w("ScreenRecordService", "Could not dispatch mute update to service", e)
+                }
+            }
+        }
     }
 
     override fun onCreate() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        isMicMuted = audioManager.isMicrophoneMute
-        _isMicMutedFlow.value = isMicMuted
+        isMicMuted = _isMicMutedFlow.value
         createNotificationChannel()
     }
 
@@ -328,6 +352,7 @@ class ScreenRecordService : Service() {
             isPaused = false
             _isRecordingFlow.value = true
             _isPausedFlow.value = false
+            applyMicMute(_isMicMutedFlow.value)
             updateNotification()
             updateFloatingWidgetAppearance()
             Log.d("ScreenRecordService", "Recording started: ${recordingFile?.absolutePath}")
@@ -360,6 +385,7 @@ class ScreenRecordService : Service() {
                 mediaRecorder?.resume()
                 isPaused = false
                 _isPausedFlow.value = false
+                applyMicMute(_isMicMutedFlow.value)
                 updateNotification()
                 updateFloatingWidgetAppearance()
                 Log.d("ScreenRecordService", "Recording resumed")
@@ -492,7 +518,7 @@ class ScreenRecordService : Service() {
                 typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
                 setPadding(dp(10), dp(8), dp(10), dp(8))
                 setOnClickListener {
-                    applyMicMute(!isMicMuted)
+                    applyMicMute(!_isMicMutedFlow.value)
                 }
             }
             micToggleView = micToggle
@@ -607,9 +633,7 @@ class ScreenRecordService : Service() {
             windowManager?.addView(floatingView, params)
             isFloatingWidgetVisible = true
             _isWidgetVisibleFlow.value = true
-            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            isMicMuted = audioManager.isMicrophoneMute
-            _isMicMutedFlow.value = isMicMuted
+            isMicMuted = _isMicMutedFlow.value
             updateFloatingWidgetAppearance()
         } catch (e: Exception) {
             Log.e("ScreenRecordService", "Failed to show floating widget", e)
@@ -634,9 +658,18 @@ class ScreenRecordService : Service() {
         val startBtn = startBtnView ?: return
         val pauseResumeBtn = pauseResumeBtnView ?: return
         val stopCloseBtn = stopCloseBtnView ?: return
+        val muted = _isMicMutedFlow.value
+        isMicMuted = muted
+
+        // Sleek translucent gaming HUD frame color adapts to recording state
+        floatingView?.background = when {
+            !isRecording -> pillDrawable(0xD90B0E14.toInt(), 0x5538BDF8.toInt(), 1)
+            isPaused -> pillDrawable(0xE6131720.toInt(), 0x77F59E0B.toInt(), 1)
+            else -> pillDrawable(0xE6131720.toInt(), 0x77EF4444.toInt(), 1)
+        }
 
         // Mic button state
-        if (isMicMuted) {
+        if (muted) {
             micToggle.text = "MUTED"
             micToggle.background = pillDrawable(0xFFDC2626.toInt())
         } else {
