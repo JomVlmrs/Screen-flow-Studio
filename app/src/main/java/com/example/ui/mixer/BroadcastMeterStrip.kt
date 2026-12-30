@@ -221,16 +221,22 @@ fun BroadcastMixerChannel(
     onToggleMute: () -> Unit,
     onVolumeChange: (Float) -> Unit,
     modifier: Modifier = Modifier,
+    isSourceOff: Boolean = false,
     trailingHeaderContent: (@Composable () -> Unit)? = null,
     footerContent: (@Composable () -> Unit)? = null
 ) {
     val safeVol = volume.coerceIn(0f, 1f)
     val percent = (safeVol * 100).toInt().coerceIn(0, 100)
-    val effectiveMute = isMuted || percent == 0
-    val dbText = formatDbReadout(
-        db = if (effectiveMute) METER_FLOOR_DB else meterPeakDb,
-        isMuted = effectiveMute
-    )
+    val effectiveMute = !isSourceOff && (isMuted || percent == 0)
+    val meterInactive = isSourceOff || effectiveMute
+    val dbText = if (isSourceOff) {
+        "OFF"
+    } else {
+        formatDbReadout(
+            db = if (effectiveMute) METER_FLOOR_DB else meterPeakDb,
+            isMuted = effectiveMute
+        )
+    }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -250,11 +256,12 @@ fun BroadcastMixerChannel(
                     Text(
                         text = title,
                         style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = if (isSourceOff) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                        else MaterialTheme.colorScheme.onSurface
                     )
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = statusColor.copy(alpha = 0.16f)
+                        color = statusColor.copy(alpha = if (isSourceOff) 0.12f else 0.16f)
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
@@ -280,8 +287,11 @@ fun BroadcastMixerChannel(
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (effectiveMute) MaterialTheme.colorScheme.error
-                    else MaterialTheme.colorScheme.onSurfaceVariant
+                    color = when {
+                        isSourceOff -> MaterialTheme.colorScheme.onSurfaceVariant
+                        effectiveMute -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
                 )
             }
 
@@ -302,6 +312,7 @@ fun BroadcastMixerChannel(
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 11.sp,
                         color = when {
+                            isSourceOff -> MaterialTheme.colorScheme.onSurfaceVariant
                             isClipping -> MaterialTheme.colorScheme.error
                             effectiveMute -> MaterialTheme.colorScheme.error
                             else -> MaterialTheme.colorScheme.onSurface
@@ -311,14 +322,19 @@ fun BroadcastMixerChannel(
                 }
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = accentColor.copy(alpha = if (effectiveMute) 0.08f else 0.16f)
+                    color = if (isSourceOff) MaterialTheme.colorScheme.surfaceVariant
+                    else accentColor.copy(alpha = if (effectiveMute) 0.08f else 0.16f)
                 ) {
                     Text(
                         text = "$percent%",
                         fontFamily = MonoFontFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
-                        color = if (effectiveMute) MaterialTheme.colorScheme.error else accentColor,
+                        color = when {
+                            isSourceOff -> MaterialTheme.colorScheme.onSurfaceVariant
+                            effectiveMute -> MaterialTheme.colorScheme.error
+                            else -> accentColor
+                        },
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
                     )
                 }
@@ -327,11 +343,11 @@ fun BroadcastMixerChannel(
 
         // Real-time Horizontal dBFS Meter
         BroadcastDbMeter(
-            rmsNorm = if (effectiveMute) 0f else meterRmsNorm,
-            peakNorm = if (effectiveMute) 0f else meterPeakNorm,
-            peakHoldNorm = if (effectiveMute) 0f else meterPeakHoldNorm,
-            isMuted = effectiveMute,
-            isClipping = isClipping && !effectiveMute
+            rmsNorm = if (meterInactive) 0f else meterRmsNorm,
+            peakNorm = if (meterInactive) 0f else meterPeakNorm,
+            peakHoldNorm = if (meterInactive) 0f else meterPeakHoldNorm,
+            isMuted = meterInactive,
+            isClipping = isClipping && !meterInactive
         )
 
         // Precision 0–100% Volume Fader + 48dp Mute Toggle
@@ -349,15 +365,26 @@ fun BroadcastMixerChannel(
                         .size(38.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(
-                            if (effectiveMute) MaterialTheme.colorScheme.errorContainer
-                            else accentColor.copy(alpha = 0.16f)
+                            when {
+                                isSourceOff -> MaterialTheme.colorScheme.surfaceVariant
+                                effectiveMute -> MaterialTheme.colorScheme.errorContainer
+                                else -> accentColor.copy(alpha = 0.16f)
+                            }
                         ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = if (effectiveMute) mutedIcon else activeIcon,
-                        contentDescription = if (effectiveMute) "Unmute $title" else "Mute $title",
-                        tint = if (effectiveMute) MaterialTheme.colorScheme.error else accentColor,
+                        imageVector = if (meterInactive) mutedIcon else activeIcon,
+                        contentDescription = when {
+                            isSourceOff -> "Enable $title"
+                            effectiveMute -> "Unmute $title"
+                            else -> "Mute $title"
+                        },
+                        tint = when {
+                            isSourceOff -> MaterialTheme.colorScheme.onSurfaceVariant
+                            effectiveMute -> MaterialTheme.colorScheme.error
+                            else -> accentColor
+                        },
                         modifier = Modifier.size(19.dp)
                     )
                 }
@@ -367,12 +394,16 @@ fun BroadcastMixerChannel(
                 Slider(
                     value = safeVol,
                     onValueChange = { onVolumeChange(it.coerceIn(0f, 1f)) },
+                    enabled = !isSourceOff,
                     valueRange = 0f..1f,
                     modifier = Modifier.testTag(sliderTag),
                     colors = SliderDefaults.colors(
                         thumbColor = if (effectiveMute) MaterialTheme.colorScheme.error else accentColor,
                         activeTrackColor = if (effectiveMute) MaterialTheme.colorScheme.error else accentColor,
-                        inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant
+                        inactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant,
+                        disabledThumbColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+                        disabledActiveTrackColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f),
+                        disabledInactiveTrackColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
                     )
                 )
             }

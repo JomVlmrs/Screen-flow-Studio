@@ -54,11 +54,15 @@ enum class GameProfile(
     ULTRA("Ultra HD", "Ultra", 1920, 1080, 60, 16, "1080p · 60 FPS\nMax detail")
 }
 
-enum class AudioSourceMode(val label: String, val subtitle: String) {
-    MUTED("Muted", "Record gameplay video without audio"),
-    MIC_ONLY("Microphone Only", "Voiceover, commentary, and external mics"),
-    INTERNAL_ONLY("Internal Audio", "Game audio only (Android 10+)"),
-    MIC_AND_INTERNAL("Mic + Internal Audio", "Record voice and game sound together")
+enum class AudioSourceMode(
+    val label: String,
+    val shortLabel: String,
+    val subtitle: String
+) {
+    MUTED("Mute", "Mute", "No audio recorded"),
+    INTERNAL_ONLY("Internal Audio", "Internal", "Game & system sound only (Android 10+)"),
+    MIC_ONLY("Microphone (External)", "Mic", "Phone, wired, USB, or Bluetooth mic only"),
+    MIC_AND_INTERNAL("Internal & Microphone", "Both", "Record game sound and your voice together")
 }
 
 enum class AudioPreset(val label: String, val shortLabel: String, val description: String) {

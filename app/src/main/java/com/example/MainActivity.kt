@@ -170,6 +170,8 @@ class MainActivity : ComponentActivity() {
             putExtra(ScreenRecordService.EXTRA_FRAMERATE, settings.frameRate)
             putExtra(ScreenRecordService.EXTRA_SHOW_WIDGET, settings.showFloatingWidget)
             putExtra(ScreenRecordService.EXTRA_PREFERRED_MIC_ID, settings.selectedMicDeviceId)
+            putExtra(ScreenRecordService.EXTRA_MIC_VOLUME, settings.micVolume.coerceIn(0f, 1f))
+            putExtra(ScreenRecordService.EXTRA_INTERNAL_VOLUME, settings.internalAudioVolume.coerceIn(0f, 1f))
             putExtra(
                 ScreenRecordService.EXTRA_AUDIO_MODE,
                 when (settings.audioSource) {

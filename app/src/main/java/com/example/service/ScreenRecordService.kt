@@ -50,6 +50,7 @@ class ScreenRecordService : Service() {
 
     private val binder = LocalBinder()
     private var mediaProjection: MediaProjection? = null
+    private var gamingEngine: GamingCaptureEngine? = null
     private var mediaRecorder: MediaRecorder? = null
     private var virtualDisplay: VirtualDisplay? = null
 
@@ -104,6 +105,8 @@ class ScreenRecordService : Service() {
         const val ACTION_SHOW_WIDGET = "ACTION_SHOW_WIDGET"
         const val ACTION_HIDE_WIDGET = "ACTION_HIDE_WIDGET"
         const val ACTION_SET_MIC_MUTED = "ACTION_SET_MIC_MUTED"
+        const val ACTION_SET_INTERNAL_MUTED = "ACTION_SET_INTERNAL_MUTED"
+        const val ACTION_UPDATE_VOLUMES = "ACTION_UPDATE_VOLUMES"
 
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_RESULT_DATA = "resultData"
@@ -116,6 +119,9 @@ class ScreenRecordService : Service() {
         const val EXTRA_SHOW_WIDGET = "showWidget"
         const val EXTRA_PREFERRED_MIC_ID = "preferredMicId"
         const val EXTRA_MIC_MUTED = "micMuted"
+        const val EXTRA_INTERNAL_MUTED = "internalMuted"
+        const val EXTRA_MIC_VOLUME = "micVolume"
+        const val EXTRA_INTERNAL_VOLUME = "internalVolume"
         const val EXTRA_AUTO_START_RECORDING = "autoStartRecording"
 
         private val _isRecordingFlow = MutableStateFlow(false)
@@ -127,6 +133,21 @@ class ScreenRecordService : Service() {
         private val _isMicMutedFlow = MutableStateFlow(false)
         val isMicMutedFlow: StateFlow<Boolean> = _isMicMutedFlow.asStateFlow()
 
+        private val _isInternalMutedFlow = MutableStateFlow(false)
+        val isInternalMutedFlow: StateFlow<Boolean> = _isInternalMutedFlow.asStateFlow()
+
+        private val _micVolumeFlow = MutableStateFlow(0.4f)
+        val micVolumeFlow: StateFlow<Float> = _micVolumeFlow.asStateFlow()
+
+        private val _internalVolumeFlow = MutableStateFlow(1.0f)
+        val internalVolumeFlow: StateFlow<Float> = _internalVolumeFlow.asStateFlow()
+
+        private val _liveMicDbFlow = MutableStateFlow(-60f to -60f)
+        val liveMicDbFlow: StateFlow<Pair<Float, Float>> = _liveMicDbFlow.asStateFlow()
+
+        private val _liveInternalDbFlow = MutableStateFlow(-60f to -60f)
+        val liveInternalDbFlow: StateFlow<Pair<Float, Float>> = _liveInternalDbFlow.asStateFlow()
+
         private val _isWidgetVisibleFlow = MutableStateFlow(false)
         val isWidgetVisibleFlow: StateFlow<Boolean> = _isWidgetVisibleFlow.asStateFlow()
 
@@ -135,17 +156,12 @@ class ScreenRecordService : Service() {
 
         /**
          * Single source of truth for microphone mute across Mixer, Home preview,
-         * LiveMicMonitor, and the floating gaming HUD widget. Never lets unreliable
-         * AudioManager.isMicrophoneMute queries silently flip mute back to unmuted.
+         * LiveMicMonitor, GamingCaptureEngine, and the floating gaming HUD widget.
+         * On Android 10+ dual-stream capture, muting is applied strictly to the
+         * microphone stream in software so internal game audio is NEVER muted.
          */
         fun setMicMuted(context: Context, muted: Boolean) {
             _isMicMutedFlow.value = muted
-            try {
-                val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                audioManager.isMicrophoneMute = muted
-            } catch (e: Exception) {
-                Log.w("ScreenRecordService", "Could not update AudioManager mute flag", e)
-            }
             if (isWidgetVisibleFlow.value || isServiceRunning) {
                 try {
                     val intent = Intent(context, ScreenRecordService::class.java).apply {
@@ -154,7 +170,47 @@ class ScreenRecordService : Service() {
                     }
                     context.startService(intent)
                 } catch (e: Exception) {
-                    Log.w("ScreenRecordService", "Could not dispatch mute update to service", e)
+                    Log.w("ScreenRecordService", "Could not dispatch mic mute update", e)
+                }
+            }
+        }
+
+        /**
+         * Independent mute control for internal game audio (never mutes microphone).
+         */
+        fun setInternalMuted(context: Context, muted: Boolean) {
+            _isInternalMutedFlow.value = muted
+            if (isServiceRunning) {
+                try {
+                    val intent = Intent(context, ScreenRecordService::class.java).apply {
+                        action = ACTION_SET_INTERNAL_MUTED
+                        putExtra(EXTRA_INTERNAL_MUTED, muted)
+                    }
+                    context.startService(intent)
+                } catch (e: Exception) {
+                    Log.w("ScreenRecordService", "Could not dispatch internal mute update", e)
+                }
+            }
+        }
+
+        /**
+         * Updates live mixing gains (0f..1f) immediately during recording.
+         */
+        fun setMixVolumes(context: Context, micVol: Float, internalVol: Float) {
+            val safeMic = micVol.coerceIn(0f, 1f)
+            val safeInternal = internalVol.coerceIn(0f, 1f)
+            _micVolumeFlow.value = safeMic
+            _internalVolumeFlow.value = safeInternal
+            if (isServiceRunning) {
+                try {
+                    val intent = Intent(context, ScreenRecordService::class.java).apply {
+                        action = ACTION_UPDATE_VOLUMES
+                        putExtra(EXTRA_MIC_VOLUME, safeMic)
+                        putExtra(EXTRA_INTERNAL_VOLUME, safeInternal)
+                    }
+                    context.startService(intent)
+                } catch (e: Exception) {
+                    Log.w("ScreenRecordService", "Could not dispatch volume update", e)
                 }
             }
         }
@@ -188,18 +244,41 @@ class ScreenRecordService : Service() {
                 val muted = intent.getBooleanExtra(EXTRA_MIC_MUTED, false)
                 applyMicMute(muted)
             }
+            ACTION_SET_INTERNAL_MUTED -> {
+                val muted = intent.getBooleanExtra(EXTRA_INTERNAL_MUTED, false)
+                _isInternalMutedFlow.value = muted
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    gamingEngine?.internalMuted = muted
+                }
+            }
+            ACTION_UPDATE_VOLUMES -> {
+                val micVol = intent.getFloatExtra(EXTRA_MIC_VOLUME, _micVolumeFlow.value).coerceIn(0f, 1f)
+                val internalVol = intent.getFloatExtra(EXTRA_INTERNAL_VOLUME, _internalVolumeFlow.value).coerceIn(0f, 1f)
+                _micVolumeFlow.value = micVol
+                _internalVolumeFlow.value = internalVol
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    gamingEngine?.micVolume = micVol
+                    gamingEngine?.internalVolume = internalVol
+                }
+            }
             ACTION_START -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 @Suppress("DEPRECATION")
                 val resultData = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
-                screenWidth = intent.getIntExtra(EXTRA_WIDTH, 1080)
-                screenHeight = intent.getIntExtra(EXTRA_HEIGHT, 1920)
+                screenWidth = intent.getIntExtra(EXTRA_WIDTH, 1920)
+                screenHeight = intent.getIntExtra(EXTRA_HEIGHT, 1080)
                 screenDensity = intent.getIntExtra(EXTRA_DENSITY, 1)
-                bitrate = intent.getIntExtra(EXTRA_BITRATE, 8 * 1000 * 1000)
+                bitrate = intent.getIntExtra(EXTRA_BITRATE, 12 * 1000 * 1000)
                 frameRate = intent.getIntExtra(EXTRA_FRAMERATE, 60)
-                audioSourceMode = intent.getIntExtra(EXTRA_AUDIO_MODE, 1)
+                audioSourceMode = intent.getIntExtra(EXTRA_AUDIO_MODE, 3)
                 showWidget = intent.getBooleanExtra(EXTRA_SHOW_WIDGET, true)
                 preferredMicDeviceId = intent.getIntExtra(EXTRA_PREFERRED_MIC_ID, -1)
+                if (intent.hasExtra(EXTRA_MIC_VOLUME)) {
+                    _micVolumeFlow.value = intent.getFloatExtra(EXTRA_MIC_VOLUME, 0.4f).coerceIn(0f, 1f)
+                }
+                if (intent.hasExtra(EXTRA_INTERNAL_VOLUME)) {
+                    _internalVolumeFlow.value = intent.getFloatExtra(EXTRA_INTERNAL_VOLUME, 1.0f).coerceIn(0f, 1f)
+                }
 
                 if (resultCode != Activity.RESULT_CANCELED && resultData != null) {
                     isStoppingRecording = false
@@ -300,37 +379,83 @@ class ScreenRecordService : Service() {
             if (storageDir != null && !storageDir.exists()) {
                 storageDir.mkdirs()
             }
-            recordingFile = File(storageDir, fileName)
+            val outFile = File(storageDir, fileName)
+            recordingFile = outFile
 
+            // Prefer dual-stream GamingCaptureEngine on Android 10+ so Internal Game Audio
+            // and Microphone Audio are captured & muted completely independently!
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val engine = GamingCaptureEngine(
+                    context = this,
+                    mediaProjection = projection,
+                    outputFile = outFile,
+                    width = screenWidth,
+                    height = screenHeight,
+                    densityDpi = screenDensity,
+                    videoBitrate = bitrate,
+                    frameRate = frameRate,
+                    audioSourceMode = audioSourceMode,
+                    preferredMicDeviceId = preferredMicDeviceId,
+                    initialMicMuted = _isMicMutedFlow.value,
+                    initialInternalMuted = _isInternalMutedFlow.value,
+                    initialMicVolume = _micVolumeFlow.value,
+                    initialInternalVolume = _internalVolumeFlow.value,
+                    onMicMeter = { rmsDb, peakDb -> _liveMicDbFlow.value = rmsDb to peakDb },
+                    onInternalMeter = { rmsDb, peakDb -> _liveInternalDbFlow.value = rmsDb to peakDb }
+                )
+                if (engine.start()) {
+                    gamingEngine = engine
+                    // Ensure global OS mic mute is OFF so internal audio & game voice stay unaffected
+                    try {
+                        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                        if (audioManager.isMicrophoneMute) {
+                            audioManager.isMicrophoneMute = false
+                        }
+                    } catch (_: Exception) {
+                    }
+                    isRecording = true
+                    isPaused = false
+                    _isRecordingFlow.value = true
+                    _isPausedFlow.value = false
+                    updateNotification()
+                    updateFloatingWidgetAppearance()
+                    Log.d("ScreenRecordService", "Dual-stream recording started: ${outFile.absolutePath}")
+                    return true
+                }
+            }
+
+            // Fallback for Android 9 and older (or devices where MediaCodec init failed)
             mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 MediaRecorder(this)
             } else {
                 @Suppress("DEPRECATION")
                 MediaRecorder()
             }.apply {
-                if (audioSourceMode > 0) {
+                if (audioSourceMode == 1 || audioSourceMode == 3) {
                     setAudioSource(MediaRecorder.AudioSource.MIC)
                 }
                 setVideoSource(MediaRecorder.VideoSource.SURFACE)
                 setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                 setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-                if (audioSourceMode > 0) {
+                if (audioSourceMode == 1 || audioSourceMode == 3) {
                     setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 }
                 setVideoEncodingBitRate(bitrate)
                 setVideoFrameRate(frameRate)
                 setVideoSize(screenWidth, screenHeight)
-                setOutputFile(recordingFile!!.absolutePath)
-                if (audioSourceMode > 0 && preferredMicDeviceId > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                setOutputFile(outFile.absolutePath)
+                if ((audioSourceMode == 1 || audioSourceMode == 3) &&
+                    preferredMicDeviceId > 0 &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                ) {
                     try {
                         val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
                         val chosenMic = MicrophoneDetector.findDeviceById(audioManager, preferredMicDeviceId)
                         if (chosenMic != null) {
                             setPreferredDevice(chosenMic)
-                            Log.d("ScreenRecordService", "Using preferred mic: ${chosenMic.productName} (id=${chosenMic.id})")
                         }
                     } catch (e: Exception) {
-                        Log.w("ScreenRecordService", "Could not route preferred mic, falling back to default", e)
+                        Log.w("ScreenRecordService", "Could not route preferred mic", e)
                     }
                 }
                 prepare()
@@ -355,7 +480,7 @@ class ScreenRecordService : Service() {
             applyMicMute(_isMicMutedFlow.value)
             updateNotification()
             updateFloatingWidgetAppearance()
-            Log.d("ScreenRecordService", "Recording started: ${recordingFile?.absolutePath}")
+            Log.d("ScreenRecordService", "Fallback recording started: ${outFile.absolutePath}")
             true
         } catch (e: Exception) {
             Log.e("ScreenRecordService", "Failed to start recording", e)
@@ -365,33 +490,39 @@ class ScreenRecordService : Service() {
     }
 
     private fun pauseRecording() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isRecording && !isPaused) {
-            try {
+        if (!isRecording || isPaused) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && gamingEngine != null) {
+                gamingEngine?.pause()
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 mediaRecorder?.pause()
-                isPaused = true
-                _isPausedFlow.value = true
-                updateNotification()
-                updateFloatingWidgetAppearance()
-                Log.d("ScreenRecordService", "Recording paused")
-            } catch (e: Exception) {
-                Log.e("ScreenRecordService", "Failed to pause recording", e)
             }
+            isPaused = true
+            _isPausedFlow.value = true
+            updateNotification()
+            updateFloatingWidgetAppearance()
+            Log.d("ScreenRecordService", "Recording paused")
+        } catch (e: Exception) {
+            Log.e("ScreenRecordService", "Failed to pause recording", e)
         }
     }
 
     private fun resumeRecording() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isRecording && isPaused) {
-            try {
+        if (!isRecording || !isPaused) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && gamingEngine != null) {
+                gamingEngine?.resume()
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 mediaRecorder?.resume()
-                isPaused = false
-                _isPausedFlow.value = false
-                applyMicMute(_isMicMutedFlow.value)
-                updateNotification()
-                updateFloatingWidgetAppearance()
-                Log.d("ScreenRecordService", "Recording resumed")
-            } catch (e: Exception) {
-                Log.e("ScreenRecordService", "Failed to resume recording", e)
             }
+            isPaused = false
+            _isPausedFlow.value = false
+            applyMicMute(_isMicMutedFlow.value)
+            updateNotification()
+            updateFloatingWidgetAppearance()
+            Log.d("ScreenRecordService", "Recording resumed")
+        } catch (e: Exception) {
+            Log.e("ScreenRecordService", "Failed to resume recording", e)
         }
     }
 
@@ -412,16 +543,23 @@ class ScreenRecordService : Service() {
         if (isStoppingRecording) return
         isStoppingRecording = true
         try {
-            if (isRecording) {
-                try {
-                    mediaRecorder?.stop()
-                } catch (e: Exception) {
-                    Log.e("ScreenRecordService", "Error stopping MediaRecorder", e)
-                }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && gamingEngine != null) {
+                gamingEngine?.stopAndRelease()
+                gamingEngine = null
             }
-            mediaRecorder?.reset()
-            mediaRecorder?.release()
-            mediaRecorder = null
+
+            if (mediaRecorder != null) {
+                if (isRecording) {
+                    try {
+                        mediaRecorder?.stop()
+                    } catch (e: Exception) {
+                        Log.e("ScreenRecordService", "Error stopping MediaRecorder", e)
+                    }
+                }
+                mediaRecorder?.reset()
+                mediaRecorder?.release()
+                mediaRecorder = null
+            }
 
             virtualDisplay?.release()
             virtualDisplay = null
@@ -442,6 +580,8 @@ class ScreenRecordService : Service() {
             isPaused = false
             _isRecordingFlow.value = false
             _isPausedFlow.value = false
+            _liveMicDbFlow.value = -60f to -60f
+            _liveInternalDbFlow.value = -60f to -60f
             isStoppingRecording = false
             updateFloatingWidgetAppearance()
         }
@@ -643,11 +783,25 @@ class ScreenRecordService : Service() {
     private fun applyMicMute(muted: Boolean) {
         isMicMuted = muted
         _isMicMutedFlow.value = muted
-        try {
-            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            audioManager.isMicrophoneMute = muted
-        } catch (e: Exception) {
-            Log.e("ScreenRecordService", "Failed to update microphone mute state", e)
+        // On Android 10+ dual-stream capture, mute ONLY the microphone stream in software
+        // so internal game audio (AudioPlaybackCapture) is NEVER silenced!
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && gamingEngine != null) {
+            gamingEngine?.micMuted = muted
+            try {
+                val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                if (audioManager.isMicrophoneMute) {
+                    audioManager.isMicrophoneMute = false
+                }
+            } catch (_: Exception) {
+            }
+        } else if (isRecording && mediaRecorder != null && (audioSourceMode == 1 || audioSourceMode == 3)) {
+            // Legacy Android 9 fallback only
+            try {
+                val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                audioManager.isMicrophoneMute = muted
+            } catch (e: Exception) {
+                Log.e("ScreenRecordService", "Failed to update legacy microphone mute state", e)
+            }
         }
         updateFloatingWidgetAppearance()
     }

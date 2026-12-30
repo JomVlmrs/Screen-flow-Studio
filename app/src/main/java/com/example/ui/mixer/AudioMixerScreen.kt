@@ -215,13 +215,18 @@ fun AudioMixerScreen(
         }
     }
 
-    // Internal audio mute state (preserves saved slider percentage when muted, like studio mixers)
-    var isInternalMuted by remember { mutableStateOf(false) }
+    // Independent internal audio mute state synced with ScreenRecordService dual-stream engine
+    val isInternalMuted by ScreenRecordService.isInternalMutedFlow.collectAsState()
+    val liveRecMicDb by ScreenRecordService.liveMicDbFlow.collectAsState()
+    val liveRecInternalDb by ScreenRecordService.liveInternalDbFlow.collectAsState()
     var lastNonZeroInternalVol by remember { mutableFloatStateOf(if (safeInternalVol > 0.01f) safeInternalVol else 0.8f) }
     LaunchedEffect(safeInternalVol) {
         if (safeInternalVol > 0.01f) {
             lastNonZeroInternalVol = safeInternalVol
         }
+    }
+    LaunchedEffect(safeMicVol, safeInternalVol) {
+        ScreenRecordService.setMixVolumes(context, safeMicVol, safeInternalVol)
     }
 
     // Real device STREAM_MUSIC volume + playback activity tracking
@@ -265,11 +270,16 @@ fun AudioMixerScreen(
         }
     }
 
+    val micEnabledBySource = settings.audioSource == AudioSourceMode.MIC_ONLY ||
+        settings.audioSource == AudioSourceMode.MIC_AND_INTERNAL
+    val internalEnabledBySource = settings.audioSource == AudioSourceMode.INTERNAL_ONLY ||
+        settings.audioSource == AudioSourceMode.MIC_AND_INTERNAL
+
     // Keep post-fader gain, mute, and Hear My Voice playback synced immediately
     SideEffect {
         micMonitor.gainMultiplier = safeMicVol
-        micMonitor.isMuted = isMicMuted
-        micMonitor.monitorAudioOutput = hearMyVoice && liveMonitorEnabled && !isRecording
+        micMonitor.isMuted = isMicMuted || !micEnabledBySource
+        micMonitor.monitorAudioOutput = hearMyVoice && liveMonitorEnabled && micEnabledBySource && !isRecording
     }
 
     // Pause/resume real AudioRecord monitoring safely with Activity lifecycle
@@ -297,8 +307,12 @@ fun AudioMixerScreen(
         }
     }
 
-    LaunchedEffect(hasMicPermission, liveMonitorEnabled, isScreenResumed, isRecording, activeMic?.deviceId) {
+    LaunchedEffect(hasMicPermission, liveMonitorEnabled, micEnabledBySource, isScreenResumed, isRecording, activeMic?.deviceId) {
         when {
+            !micEnabledBySource -> {
+                hearMyVoice = false
+                micMonitor.stop()
+            }
             !hasMicPermission -> micMonitor.setStatus(MonitorStatus.PERMISSION_REQUIRED)
             isRecording -> micMonitor.setStatus(MonitorStatus.BUSY_RECORDING)
             !liveMonitorEnabled || !isScreenResumed -> micMonitor.stop()
@@ -331,7 +345,7 @@ fun AudioMixerScreen(
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
-                            text = "${settings.audioPreset.label} · 0–100% range",
+                            text = "${settings.audioSource.label} · 0–100% range",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -361,6 +375,74 @@ fun AudioMixerScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            // Standard Mobile Screen Recorder Audio Source Selector (2x2 Grid)
+            StudioSectionHeader(
+                title = "Audio Source",
+                trailing = {
+                    val activeAccent = when (settings.audioSource) {
+                        AudioSourceMode.MUTED -> MaterialTheme.colorScheme.onSurfaceVariant
+                        AudioSourceMode.INTERNAL_ONLY -> MaterialTheme.colorScheme.primary
+                        AudioSourceMode.MIC_ONLY -> MaterialTheme.colorScheme.secondary
+                        AudioSourceMode.MIC_AND_INTERNAL -> MaterialTheme.colorScheme.tertiary
+                    }
+                    SpecPill(
+                        label = settings.audioSource.shortLabel,
+                        leadingDotColor = activeAccent
+                    )
+                }
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                AudioSourceMode.entries.chunked(2).forEach { rowModes ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        rowModes.forEach { mode ->
+                            val selected = settings.audioSource == mode
+                            val modeIcon = when (mode) {
+                                AudioSourceMode.MUTED -> Icons.AutoMirrored.Rounded.VolumeOff
+                                AudioSourceMode.INTERNAL_ONLY -> Icons.Rounded.Headset
+                                AudioSourceMode.MIC_ONLY -> Icons.Rounded.Mic
+                                AudioSourceMode.MIC_AND_INTERNAL -> Icons.Rounded.GraphicEq
+                            }
+                            val accent = when (mode) {
+                                AudioSourceMode.MUTED -> MaterialTheme.colorScheme.error
+                                AudioSourceMode.INTERNAL_ONLY -> MaterialTheme.colorScheme.primary
+                                AudioSourceMode.MIC_ONLY -> MaterialTheme.colorScheme.secondary
+                                AudioSourceMode.MIC_AND_INTERNAL -> MaterialTheme.colorScheme.tertiary
+                            }
+                            val cardTitle = when (mode) {
+                                AudioSourceMode.MUTED -> "Mute"
+                                AudioSourceMode.INTERNAL_ONLY -> "Internal Audio"
+                                AudioSourceMode.MIC_ONLY -> "Microphone"
+                                AudioSourceMode.MIC_AND_INTERNAL -> "Internal & Mic"
+                            }
+                            val shortDesc = when (mode) {
+                                AudioSourceMode.MUTED -> "No audio recorded"
+                                AudioSourceMode.INTERNAL_ONLY -> "Game & system sound"
+                                AudioSourceMode.MIC_ONLY -> "Phone, wired, USB or BT"
+                                AudioSourceMode.MIC_AND_INTERNAL -> "Game sound + voice"
+                            }
+                            AudioSourceGridCard(
+                                title = cardTitle,
+                                subtitle = shortDesc,
+                                icon = modeIcon,
+                                accentColor = accent,
+                                selected = selected,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("mixer_audio_source_${mode.name.lowercase()}"),
+                                onClick = {
+                                    onUpdateSettings(
+                                        settings.copy(audioSource = mode)
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
             // Quick Audio Profiles
             StudioSectionHeader(title = "Audio Profiles")
             Row(
@@ -415,11 +497,12 @@ fun AudioMixerScreen(
             StudioSectionHeader(
                 title = "Live Audio Mixer",
                 trailing = {
-                    val liveActive = micMeter.status == MonitorStatus.ACTIVE && liveMonitorEnabled
+                    val liveActive = micEnabledBySource && micMeter.status == MonitorStatus.ACTIVE && liveMonitorEnabled
                     SpecPill(
                         label = if (liveActive) "LIVE · MAX 100%" else "MAX 100%",
                         leadingDotColor = when {
-                            isMicMuted -> MaterialTheme.colorScheme.error
+                            !micEnabledBySource && !internalEnabledBySource -> MaterialTheme.colorScheme.onSurfaceVariant
+                            micEnabledBySource && isMicMuted -> MaterialTheme.colorScheme.error
                             liveActive -> MaterialTheme.colorScheme.secondary
                             else -> null
                         }
@@ -428,6 +511,7 @@ fun AudioMixerScreen(
             )
             StudioCard {
                 val micStatusLabel = when {
+                    !micEnabledBySource -> "OFF"
                     isMicMuted || safeMicVol <= 0.001f -> "MUTED"
                     micMeter.isClipping -> "CLIP"
                     micMeter.status == MonitorStatus.ACTIVE && hearMyVoice -> "MON + LIVE"
@@ -438,6 +522,7 @@ fun AudioMixerScreen(
                     else -> "PAUSED"
                 }
                 val micStatusColor = when {
+                    !micEnabledBySource -> MaterialTheme.colorScheme.onSurfaceVariant
                     isMicMuted || safeMicVol <= 0.001f || micMeter.isClipping -> MaterialTheme.colorScheme.error
                     micMeter.status == MonitorStatus.ACTIVE && hearMyVoice -> MaterialTheme.colorScheme.primary
                     micMeter.status == MonitorStatus.ACTIVE -> MaterialTheme.colorScheme.secondary
@@ -445,6 +530,7 @@ fun AudioMixerScreen(
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
                 val micSubtitle = when {
+                    !micEnabledBySource -> "Off — switch Audio Source to enable Mic"
                     isMicMuted -> "Muted · Unmute to hear & monitor voice"
                     micMeter.isClipping -> "Clipping! Lower volume below red zone"
                     micMeter.status == MonitorStatus.ACTIVE && hearMyVoice ->
@@ -456,16 +542,24 @@ fun AudioMixerScreen(
                     else -> "Live meter paused"
                 }
 
+                val recMicActive = isRecording && micEnabledBySource
+                val dispMicRmsNorm = if (!micEnabledBySource) 0f else if (recMicActive) dbToMeterNorm(liveRecMicDb.first) else micMeter.rmsNorm
+                val dispMicPeakNorm = if (!micEnabledBySource) 0f else if (recMicActive) dbToMeterNorm(liveRecMicDb.second) else micMeter.peakNorm
+                val dispMicPeakHoldNorm = if (!micEnabledBySource) 0f else if (recMicActive) dbToMeterNorm(liveRecMicDb.second) else micMeter.peakHoldNorm
+                val dispMicPeakDb = if (!micEnabledBySource) METER_FLOOR_DB else if (recMicActive) liveRecMicDb.second else micMeter.peakDb
+                val dispMicClipping = micEnabledBySource && if (recMicActive) liveRecMicDb.second >= -1.0f && !isMicMuted else micMeter.isClipping
+
                 BroadcastMixerChannel(
                     title = "Microphone",
                     subtitle = micSubtitle,
                     volume = safeMicVol,
-                    meterRmsNorm = micMeter.rmsNorm,
-                    meterPeakNorm = micMeter.peakNorm,
-                    meterPeakHoldNorm = micMeter.peakHoldNorm,
-                    meterPeakDb = micMeter.peakDb,
+                    meterRmsNorm = dispMicRmsNorm,
+                    meterPeakNorm = dispMicPeakNorm,
+                    meterPeakHoldNorm = dispMicPeakHoldNorm,
+                    meterPeakDb = dispMicPeakDb,
                     isMuted = isMicMuted,
-                    isClipping = micMeter.isClipping,
+                    isSourceOff = !micEnabledBySource,
+                    isClipping = dispMicClipping,
                     statusLabel = micStatusLabel,
                     statusColor = micStatusColor,
                     accentColor = MaterialTheme.colorScheme.secondary,
@@ -473,7 +567,19 @@ fun AudioMixerScreen(
                     mutedIcon = Icons.Rounded.MicOff,
                     sliderTag = "mic_volume_slider",
                     muteTag = "mic_fader_mute_button",
-                    onToggleMute = { setMicMuted(!isMicMuted) },
+                    onToggleMute = {
+                        if (!micEnabledBySource) {
+                            val nextSource = if (internalEnabledBySource) {
+                                AudioSourceMode.MIC_AND_INTERNAL
+                            } else {
+                                AudioSourceMode.MIC_ONLY
+                            }
+                            onUpdateSettings(settings.copy(audioSource = nextSource))
+                            setMicMuted(false)
+                        } else {
+                            setMicMuted(!isMicMuted)
+                        }
+                    },
                     onVolumeChange = {
                         onUpdateSettings(
                             settings.copy(
@@ -641,34 +747,44 @@ fun AudioMixerScreen(
                     color = MaterialTheme.colorScheme.outlineVariant
                 )
 
-                val internalEffMuted = isInternalMuted || safeInternalVol <= 0.001f || deviceMusicVol == 0
+                val recInternalActive = isRecording && internalEnabledBySource
+                val internalEffMuted = internalEnabledBySource && (isInternalMuted || safeInternalVol <= 0.001f || (!recInternalActive && deviceMusicVol == 0))
                 val internalStatusLabel = when {
+                    !internalEnabledBySource -> "OFF"
                     internalEffMuted -> "MUTED"
+                    recInternalActive -> "LIVE REC"
                     isMusicPlaying -> "PLAYING"
                     else -> "READY"
                 }
                 val internalStatusColor = when {
+                    !internalEnabledBySource -> MaterialTheme.colorScheme.onSurfaceVariant
                     internalEffMuted -> MaterialTheme.colorScheme.error
-                    isMusicPlaying -> MaterialTheme.colorScheme.primary
+                    recInternalActive || isMusicPlaying -> MaterialTheme.colorScheme.primary
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
                 val deviceVolPct = (deviceMusicRatio * 100).toInt().coerceIn(0, 100)
+                val dispIntRmsNorm = if (!internalEnabledBySource) 0f else if (recInternalActive) dbToMeterNorm(liveRecInternalDb.first) else if (isMusicPlaying) internalNorm else internalNorm * 0.35f
+                val dispIntPeakNorm = if (!internalEnabledBySource) 0f else if (recInternalActive) dbToMeterNorm(liveRecInternalDb.second) else internalNorm
+                val dispIntPeakDb = if (!internalEnabledBySource) METER_FLOOR_DB else if (recInternalActive) liveRecInternalDb.second else internalDb
 
                 BroadcastMixerChannel(
                     title = "Internal Audio",
                     subtitle = when {
-                        isInternalMuted -> "Muted · Tap speaker to restore"
+                        !internalEnabledBySource -> "Off — switch Audio Source to enable Internal Audio"
+                        isInternalMuted -> "Muted · Mic stays ON independently"
+                        recInternalActive -> "Capturing separate game audio track"
                         deviceMusicVol == 0 -> "Device media volume is 0%"
                         isMusicPlaying -> "Media active · System vol $deviceVolPct%"
                         else -> "Game & system · System vol $deviceVolPct%"
                     },
                     volume = safeInternalVol,
-                    meterRmsNorm = if (isMusicPlaying) internalNorm else internalNorm * 0.35f,
-                    meterPeakNorm = internalNorm,
-                    meterPeakHoldNorm = internalNorm,
-                    meterPeakDb = internalDb,
+                    meterRmsNorm = dispIntRmsNorm,
+                    meterPeakNorm = dispIntPeakNorm,
+                    meterPeakHoldNorm = dispIntPeakNorm,
+                    meterPeakDb = dispIntPeakDb,
                     isMuted = isInternalMuted,
-                    isClipping = false,
+                    isSourceOff = !internalEnabledBySource,
+                    isClipping = internalEnabledBySource && recInternalActive && liveRecInternalDb.second >= -1.0f && !isInternalMuted,
                     statusLabel = internalStatusLabel,
                     statusColor = internalStatusColor,
                     accentColor = MaterialTheme.colorScheme.primary,
@@ -677,8 +793,16 @@ fun AudioMixerScreen(
                     sliderTag = "internal_volume_slider",
                     muteTag = "internal_fader_mute_button",
                     onToggleMute = {
-                        if (isInternalMuted || safeInternalVol <= 0.001f) {
-                            isInternalMuted = false
+                        if (!internalEnabledBySource) {
+                            val nextSource = if (micEnabledBySource) {
+                                AudioSourceMode.MIC_AND_INTERNAL
+                            } else {
+                                AudioSourceMode.INTERNAL_ONLY
+                            }
+                            onUpdateSettings(settings.copy(audioSource = nextSource))
+                            ScreenRecordService.setInternalMuted(context, false)
+                        } else if (isInternalMuted || safeInternalVol <= 0.001f) {
+                            ScreenRecordService.setInternalMuted(context, false)
                             if (safeInternalVol <= 0.001f) {
                                 onUpdateSettings(
                                     settings.copy(
@@ -688,12 +812,12 @@ fun AudioMixerScreen(
                                 )
                             }
                         } else {
-                            isInternalMuted = true
+                            ScreenRecordService.setInternalMuted(context, true)
                         }
                     },
                     onVolumeChange = {
                         if (it > 0.01f && isInternalMuted) {
-                            isInternalMuted = false
+                            ScreenRecordService.setInternalMuted(context, false)
                         }
                         onUpdateSettings(
                             settings.copy(
@@ -704,7 +828,7 @@ fun AudioMixerScreen(
                     },
                     footerContent = {
                         Text(
-                            text = "Tracks device media volume & playback state",
+                            text = "Separate from Microphone · Muting mic never mutes game audio (Android 10+)",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -970,86 +1094,6 @@ fun AudioMixerScreen(
                 }
             }
 
-            // Audio Source Selector
-            StudioSectionHeader(title = "Recording Source")
-            StudioCard {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    AudioSourceMode.entries.forEachIndexed { index, mode ->
-                        val selected = settings.audioSource == mode
-                        val modeIcon = when (mode) {
-                            AudioSourceMode.MUTED -> Icons.AutoMirrored.Rounded.VolumeOff
-                            AudioSourceMode.MIC_ONLY -> Icons.Rounded.Mic
-                            AudioSourceMode.INTERNAL_ONLY -> Icons.Rounded.Headset
-                            AudioSourceMode.MIC_AND_INTERNAL -> Icons.Rounded.GraphicEq
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(
-                                    if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                                    else Color.Transparent
-                                )
-                                .clickable {
-                                    onUpdateSettings(
-                                        settings.copy(
-                                            audioSource = mode,
-                                            audioPreset = AudioPreset.CUSTOM
-                                        )
-                                    )
-                                }
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Icon(
-                                    imageVector = modeIcon,
-                                    contentDescription = null,
-                                    tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Column {
-                                    Text(
-                                        text = mode.label,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Text(
-                                        text = mode.subtitle,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                            RadioButton(
-                                selected = selected,
-                                onClick = {
-                                    onUpdateSettings(
-                                        settings.copy(
-                                            audioSource = mode,
-                                            audioPreset = AudioPreset.CUSTOM
-                                        )
-                                    )
-                                },
-                                colors = RadioButtonDefaults.colors(
-                                    selectedColor = MaterialTheme.colorScheme.primary
-                                )
-                            )
-                        }
-                        if (index < AudioSourceMode.entries.lastIndex) {
-                            HorizontalDivider(
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                            )
-                        }
-                    }
-                }
-            }
-
             // Shortcut Banner to Microphone Filter
             StudioCard(
                 onClick = onNavigateToMicFilters,
@@ -1168,6 +1212,81 @@ private fun ProfilePresetCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+@Composable
+private fun AudioSourceGridCard(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    accentColor: Color,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        color = if (selected) accentColor.copy(alpha = 0.15f) else MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) accentColor else MaterialTheme.colorScheme.outlineVariant
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (selected) accentColor.copy(alpha = 0.22f)
+                            else MaterialTheme.colorScheme.surfaceVariant
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = title,
+                        tint = if (selected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                if (selected) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = "Selected",
+                        tint = accentColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.88f),
+                    maxLines = 1
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (selected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
         }
     }
 }

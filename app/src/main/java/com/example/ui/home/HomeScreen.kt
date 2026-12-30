@@ -34,8 +34,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Headset
 import androidx.compose.material.icons.rounded.LiveTv
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.ScreenRotation
@@ -761,6 +764,58 @@ fun HomeScreen(
                 }
             }
 
+            // Standard Screen Recorder Audio Source Selector (Mute / Internal / Mic / Both)
+            StudioSectionHeader(
+                title = "Audio Source",
+                trailing = {
+                    val sourceAccent = when (settings.audioSource) {
+                        AudioSourceMode.MUTED -> MaterialTheme.colorScheme.onSurfaceVariant
+                        AudioSourceMode.INTERNAL_ONLY -> MaterialTheme.colorScheme.primary
+                        AudioSourceMode.MIC_ONLY -> MaterialTheme.colorScheme.secondary
+                        AudioSourceMode.MIC_AND_INTERNAL -> MaterialTheme.colorScheme.tertiary
+                    }
+                    SpecPill(
+                        label = settings.audioSource.shortLabel,
+                        leadingDotColor = sourceAccent
+                    )
+                }
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AudioSourceMode.entries.forEach { mode ->
+                    val selected = settings.audioSource == mode
+                    val modeIcon = when (mode) {
+                        AudioSourceMode.MUTED -> Icons.AutoMirrored.Rounded.VolumeOff
+                        AudioSourceMode.INTERNAL_ONLY -> Icons.Rounded.Headset
+                        AudioSourceMode.MIC_ONLY -> Icons.Rounded.Mic
+                        AudioSourceMode.MIC_AND_INTERNAL -> Icons.Rounded.GraphicEq
+                    }
+                    val accent = when (mode) {
+                        AudioSourceMode.MUTED -> MaterialTheme.colorScheme.error
+                        AudioSourceMode.INTERNAL_ONLY -> MaterialTheme.colorScheme.primary
+                        AudioSourceMode.MIC_ONLY -> MaterialTheme.colorScheme.secondary
+                        AudioSourceMode.MIC_AND_INTERNAL -> MaterialTheme.colorScheme.tertiary
+                    }
+                    AudioSourceTile(
+                        label = mode.shortLabel,
+                        icon = modeIcon,
+                        selected = selected,
+                        accentColor = accent,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 56.dp)
+                            .testTag("home_audio_source_${mode.name.lowercase()}"),
+                        onClick = {
+                            onUpdateSettings(
+                                settings.copy(audioSource = mode)
+                            )
+                        }
+                    )
+                }
+            }
+
             // Quick Audio Mode Switcher
             StudioSectionHeader(title = "Quick Audio Mode")
             Row(
@@ -977,6 +1032,48 @@ private fun QuickModeTile(
                     lineHeight = 14.sp
                 ),
                 color = if (selected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun AudioSourceTile(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    accentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = RoundedCornerShape(16.dp),
+        color = if (selected) accentColor.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) accentColor else MaterialTheme.colorScheme.outlineVariant
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 10.dp, horizontal = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (selected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (selected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
             )
         }
     }
