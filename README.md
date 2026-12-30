@@ -1,4 +1,4 @@
-# ScreenCast Recorder
+# Screenflow
 
 An Android screen recorder built with Kotlin, Jetpack Compose, and Material 3. Designed for creators, gamers, and streamers with a floating control widget, a real-time audio mixer, live self-monitoring (**Hear My Voice**), deduplicated microphone detection, and a dedicated **Microphone Filter** panel.
 
@@ -94,7 +94,7 @@ When prompted by Android, allow:
 
 ## Troubleshooting
 
-- **Floating widget doesn't appear:** Make sure *Display over other apps* is enabled for ScreenCast in Android Settings, and check that **Floating Control Widget** is turned on in the app.
+- **Floating widget doesn't appear:** Make sure *Display over other apps* is enabled for Screenflow in Android Settings, and check that **Floating Control Widget** is turned on in the app.
 - **Speaker echo with "Hear My Voice":** Plug in headphones or a headset before turning **Hear My Voice** on.
 - **Live meter says "REC" or pauses during recording:** Android gives exclusive microphone access to the active recording stream, so the Mixer's live preview meter automatically pauses while recording and resumes afterward.
 - **Internal audio meter doesn't bounce like the mic:** Android restricts silent background capture of other apps' audio without an active capture session, so the Internal Audio strip reflects your device's real media volume and active playback state.

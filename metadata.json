@@ -1,5 +1,5 @@
 {
-  "name": "ScreenCast Recorder",
+  "name": "Screenflow",
   "description": "Mobile gaming screen recorder with 16:9/9:16/Auto orientation, Esports/Balanced/Eco/Ultra profiles, floating control widget, real-time dBFS audio mixer, Hear My Voice monitoring, deduplicated mic selection, and Microphone Filter.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

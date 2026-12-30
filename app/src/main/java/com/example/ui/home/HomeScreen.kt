@@ -218,7 +218,7 @@ fun HomeScreen(
                         }
                         Column {
                             Text(
-                                text = "ScreenCast",
+                                text = "Screenflow",
                                 style = MaterialTheme.typography.titleLarge,
                                 color = MaterialTheme.colorScheme.onBackground
                             )

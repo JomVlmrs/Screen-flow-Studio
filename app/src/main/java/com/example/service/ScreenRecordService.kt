@@ -343,7 +343,7 @@ class ScreenRecordService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("ScreenCast Recorder")
+            .setContentTitle("Screenflow")
             .setContentText(content)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentIntent(pendingIntent)
@@ -374,7 +374,7 @@ class ScreenRecordService : Service() {
             projection.registerCallback(mediaProjectionCallback, Handler(Looper.getMainLooper()))
 
             val dateFormat = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault())
-            val fileName = "ScreenCast_${dateFormat.format(Date())}.mp4"
+            val fileName = "Screenflow_${dateFormat.format(Date())}.mp4"
             val storageDir = getExternalFilesDir(Environment.DIRECTORY_MOVIES)
             if (storageDir != null && !storageDir.exists()) {
                 storageDir.mkdirs()
