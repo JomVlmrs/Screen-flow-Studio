@@ -16,7 +16,8 @@ data class DetectedMicrophone(
     val category: MicCategory,
     val typeLabel: String,
     val productName: String,
-    val isExternal: Boolean
+    val isExternal: Boolean,
+    val isLowBandwidthSco: Boolean = false
 )
 
 object MicrophoneDetector {
@@ -24,7 +25,11 @@ object MicrophoneDetector {
     /**
      * Detects real user-facing microphones and strictly removes duplicates reported by Android
      * (for example: multi-mic built-in arrays, USB_DEVICE + USB_HEADSET pairs, or
-     * BLUETOOTH_SCO + BLE_HEADSET + BLUETOOTH_A2DP pairs for the same headset).
+     * BLUETOOTH_SCO + BLE_HEADSET pairs for the same headset).
+     *
+     * Classic Bluetooth SCO (HFP 8–16 kHz call mode) is placed after built-in/HD mics so
+     * simply wearing wireless headphones keeps crisp A2DP stereo audio during recording
+     * unless the user explicitly selects the Bluetooth SCO microphone.
      */
     fun getDeduplicatedMicrophones(audioManager: AudioManager): List<DetectedMicrophone> {
         val rawDevices = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
@@ -41,11 +46,12 @@ object MicrophoneDetector {
             }
         }
 
-        // Order external microphones first, then built-in microphone
+        // Order: HD external mics (USB, Wired, BLE HD) -> Built-in Mic -> Classic BT SCO
         return bestByKey.values
             .map { it.second }
             .sortedWith(
-                compareBy<DetectedMicrophone> { !it.isExternal }
+                compareBy<DetectedMicrophone> { it.isLowBandwidthSco }
+                    .thenBy { !it.isExternal }
                     .thenBy { it.category.ordinal }
                     .thenBy { it.productName.lowercase() }
             )
@@ -54,7 +60,25 @@ object MicrophoneDetector {
     fun findDeviceById(audioManager: AudioManager, deviceId: Int): AudioDeviceInfo? {
         if (deviceId <= 0) return null
         return audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
-            .firstOrNull { it.id == deviceId }
+            .firstOrNull { it.id == deviceId && it.type != AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+    }
+
+    /**
+     * Selects a hardware-native sample rate supported by [device], avoiding
+     * sample-rate mismatch buzzing on Bluetooth SCO (8/16 kHz) or BLE Audio (32 kHz) headsets.
+     */
+    fun pickBestHardwareSampleRate(device: AudioDeviceInfo?, targetRate: Int): Int {
+        if (device == null) return targetRate
+        val supported = device.sampleRates
+        if (device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+            val scoOrder = intArrayOf(16000, 8000, targetRate, 48000, 44100)
+            if (supported.isEmpty()) return 16000
+            return scoOrder.firstOrNull { it in supported } ?: supported.maxOrNull() ?: 16000
+        }
+        if (supported.isEmpty()) return targetRate
+        if (targetRate in supported) return targetRate
+        val preferredOrder = intArrayOf(48000, 44100, 32000, 24000, 16000, 8000)
+        return preferredOrder.firstOrNull { it in supported } ?: supported.maxOrNull() ?: targetRate
     }
 
     private fun mapDevice(device: AudioDeviceInfo): Pair<Int, DetectedMicrophone>? {
@@ -110,37 +134,28 @@ object MicrophoneDetector {
                     isExternal = true
                 )
             }
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> {
-                val key = if (normalizedName.isNotEmpty()) "wireless:$normalizedName" else "wireless:default"
-                40 to DetectedMicrophone(
-                    canonicalKey = key,
-                    deviceId = device.id,
-                    category = MicCategory.WIRELESS,
-                    typeLabel = "Wireless / Bluetooth Mic",
-                    productName = cleanName.ifEmpty { "Bluetooth Headset" },
-                    isExternal = true
-                )
-            }
             AudioDeviceInfo.TYPE_BLE_HEADSET -> {
                 val key = if (normalizedName.isNotEmpty()) "wireless:$normalizedName" else "wireless:default"
-                38 to DetectedMicrophone(
+                42 to DetectedMicrophone(
                     canonicalKey = key,
                     deviceId = device.id,
                     category = MicCategory.WIRELESS,
-                    typeLabel = "Wireless / Bluetooth Mic",
+                    typeLabel = "Wireless Mic (BLE HD Audio)",
                     productName = cleanName.ifEmpty { "BLE Wireless Headset" },
-                    isExternal = true
+                    isExternal = true,
+                    isLowBandwidthSco = false
                 )
             }
-            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> {
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> {
                 val key = if (normalizedName.isNotEmpty()) "wireless:$normalizedName" else "wireless:default"
-                15 to DetectedMicrophone(
+                25 to DetectedMicrophone(
                     canonicalKey = key,
                     deviceId = device.id,
                     category = MicCategory.WIRELESS,
-                    typeLabel = "Wireless / Bluetooth Mic",
-                    productName = cleanName.ifEmpty { "Bluetooth Audio" },
-                    isExternal = true
+                    typeLabel = "Bluetooth Mic (Call Mode · may lower BT game audio)",
+                    productName = cleanName.ifEmpty { "Bluetooth Headset" },
+                    isExternal = true,
+                    isLowBandwidthSco = true
                 )
             }
             AudioDeviceInfo.TYPE_BUILTIN_MIC -> {
