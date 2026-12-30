@@ -16,6 +16,7 @@ import android.media.MediaMuxer
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Process
 import android.util.Log
 import androidx.annotation.RequiresApi
 import com.example.data.MicrophoneDetector
@@ -24,18 +25,26 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Dual-stream gaming screen recorder engine (Android 10+ / API 29+).
+ * Synchronized dual-stream gaming screen recorder engine (Android 10+ / API 29+).
  *
  * Captures H.264 video from [MediaProjection] and mixes TWO completely independent
  * audio streams in real time into a single stereo AAC track:
  *  1. Internal Game Audio via [AudioPlaybackCaptureConfiguration] (USAGE_GAME, USAGE_MEDIA, USAGE_UNKNOWN)
  *  2. Microphone Audio via [AudioRecord] (routed to the user's selected mic)
  *
- * Muting or adjusting volume for the microphone NEVER affects internal game audio,
- * and muting internal game audio NEVER affects the microphone.
+ * Synchronization guarantees:
+ *  - Uses the device's native output sample rate (48 kHz preferred, 44.1 kHz fallback)
+ *    so AudioPlaybackCapture and Microphone run without OS resampling skew.
+ *  - Dedicated URGENT_AUDIO blocking reader threads continuously feed bounded ring buffers,
+ *    preventing READ_NON_BLOCKING zero-padding gaps, stutter, and progressive drift.
+ *  - Shared monotonic recording origin clock aligns the first video frame, first mixed
+ *    AAC audio frame, and all pause/resume cycles to 0 ms relative offset.
+ *  - Muting or adjusting volume for the microphone NEVER affects internal game audio,
+ *    and muting internal game audio NEVER affects the microphone.
  */
 @RequiresApi(Build.VERSION_CODES.Q)
 class GamingCaptureEngine(
@@ -58,6 +67,7 @@ class GamingCaptureEngine(
 ) {
     private val evenWidth = (width.coerceAtLeast(320) and 1.inv())
     private val evenHeight = (height.coerceAtLeast(320) and 1.inv())
+    private val sampleRate = selectOptimalSampleRate(context)
 
     @Volatile
     var micMuted: Boolean = initialMicMuted
@@ -73,6 +83,8 @@ class GamingCaptureEngine(
 
     private val running = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
+    private val resetAudioAfterMuxerStart = AtomicBoolean(false)
+    private val clearRingsAfterResume = AtomicBoolean(false)
 
     private val wantsMic = audioSourceMode == 1 || audioSourceMode == 3
     private val wantsInternal = audioSourceMode == 2 || audioSourceMode == 3
@@ -86,13 +98,34 @@ class GamingCaptureEngine(
     private var internalRecorder: AudioRecord? = null
     private var micRecorder: AudioRecord? = null
 
+    // ~250 ms bounded ring buffers with max ~140 ms queued-latency trimming
+    private val internalRing = ShortRingBuffer(
+        capacity = (sampleRate / 4) * OUTPUT_CHANNELS,
+        maxQueuedSamples = (sampleRate * MAX_RING_LATENCY_MS / 1000) * OUTPUT_CHANNELS,
+        trimToSamples = (sampleRate * TRIM_RING_LATENCY_MS / 1000) * OUTPUT_CHANNELS,
+        frameSize = OUTPUT_CHANNELS
+    )
+    private val micRing = ShortRingBuffer(
+        capacity = sampleRate / 4,
+        maxQueuedSamples = sampleRate * MAX_RING_LATENCY_MS / 1000,
+        trimToSamples = sampleRate * TRIM_RING_LATENCY_MS / 1000,
+        frameSize = 1
+    )
+
     private val muxerLock = Object()
+    @Volatile
     private var muxerStarted = false
     private var videoTrackIndex = -1
     private var audioTrackIndex = -1
 
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
+    private var internalReaderThread: Thread? = null
+    private var micReaderThread: Thread? = null
+
+    // Shared monotonic timeline anchored when MediaMuxer actually starts writing
+    @Volatile
+    private var recordingOriginNs = 0L
 
     @Volatile
     private var pauseStartNs = 0L
@@ -100,8 +133,12 @@ class GamingCaptureEngine(
     @Volatile
     private var totalPausedNs = 0L
 
-    @Volatile
-    private var firstVideoPtsUs = -1L
+    // Video anchor relative to the exact same recordingOriginNs clock
+    private var firstVideoRawPtsUs = -1L
+    private var firstVideoElapsedUs = 0L
+    private var pausedAtFirstVideoNs = 0L
+    private var lastVideoPtsUs = -1L
+    private var lastAudioPtsUs = -1L
 
     fun start(): Boolean {
         return try {
@@ -128,22 +165,45 @@ class GamingCaptureEngine(
 
             running.set(true)
             paused.set(false)
+            resetAudioAfterMuxerStart.set(false)
+            clearRingsAfterResume.set(false)
+            recordingOriginNs = 0L
             pauseStartNs = 0L
             totalPausedNs = 0L
-            firstVideoPtsUs = -1L
+            firstVideoRawPtsUs = -1L
+            firstVideoElapsedUs = 0L
+            pausedAtFirstVideoNs = 0L
+            lastVideoPtsUs = -1L
+            lastAudioPtsUs = -1L
+            internalRing.clear()
+            micRing.clear()
 
             if (wantsAnyAudio) {
                 audioEncoder?.start()
                 internalRecorder?.startRecording()
                 micRecorder?.startRecording()
+
+                if (internalRecorder != null) {
+                    internalReaderThread = Thread(
+                        { runBlockingReaderLoop(internalRecorder!!, internalRing, "Internal") },
+                        "GamingInternalAudioReader"
+                    ).apply { start() }
+                }
+                if (micRecorder != null) {
+                    micReaderThread = Thread(
+                        { runBlockingReaderLoop(micRecorder!!, micRing, "Mic") },
+                        "GamingMicAudioReader"
+                    ).apply { start() }
+                }
+
                 audioThread = Thread({ runAudioMixerLoop() }, "GamingAudioMixer").apply { start() }
             }
 
             videoThread = Thread({ runVideoDrainLoop() }, "GamingVideoDrain").apply { start() }
             Log.d(
                 TAG,
-                "Started dual-stream capture ${evenWidth}x${evenHeight}@${frameRate}fps " +
-                    "(internal=${internalRecorder != null}, mic=${micRecorder != null})"
+                "Started synced dual-stream capture ${evenWidth}x${evenHeight}@${frameRate}fps " +
+                    "${sampleRate}Hz (internal=${internalRecorder != null}, mic=${micRecorder != null})"
             )
             true
         } catch (e: Exception) {
@@ -166,6 +226,7 @@ class GamingCaptureEngine(
                 totalPausedNs += (System.nanoTime() - pauseStartNs).coerceAtLeast(0L)
                 pauseStartNs = 0L
             }
+            clearRingsAfterResume.set(true)
             Log.d(TAG, "Resumed capture")
         }
     }
@@ -181,6 +242,28 @@ class GamingCaptureEngine(
             }
         }
 
+        // Stop AudioRecords first so blocking reader threads exit immediately
+        try {
+            if (internalRecorder?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                internalRecorder?.stop()
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            if (micRecorder?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                micRecorder?.stop()
+            }
+        } catch (_: Exception) {
+        }
+
+        try {
+            internalReaderThread?.join(1000L)
+        } catch (_: InterruptedException) {
+        }
+        try {
+            micReaderThread?.join(1000L)
+        } catch (_: InterruptedException) {
+        }
         try {
             audioThread?.join(1500L)
         } catch (_: InterruptedException) {
@@ -189,27 +272,17 @@ class GamingCaptureEngine(
             videoThread?.join(2000L)
         } catch (_: InterruptedException) {
         }
+        internalReaderThread = null
+        micReaderThread = null
         audioThread = null
         videoThread = null
 
-        try {
-            if (internalRecorder?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                internalRecorder?.stop()
-            }
-        } catch (_: Exception) {
-        }
         try {
             internalRecorder?.release()
         } catch (_: Exception) {
         }
         internalRecorder = null
 
-        try {
-            if (micRecorder?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                micRecorder?.stop()
-            }
-        } catch (_: Exception) {
-        }
         try {
             micRecorder?.release()
         } catch (_: Exception) {
@@ -284,7 +357,7 @@ class GamingCaptureEngine(
     private fun setupAudioEncoderAndRecorders() {
         val audioFormat = MediaFormat.createAudioFormat(
             MediaFormat.MIMETYPE_AUDIO_AAC,
-            SAMPLE_RATE,
+            sampleRate,
             OUTPUT_CHANNELS
         ).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
@@ -305,20 +378,21 @@ class GamingCaptureEngine(
                     .build()
 
                 val minInternalBuf = AudioRecord.getMinBufferSize(
-                    SAMPLE_RATE,
+                    sampleRate,
                     AudioFormat.CHANNEL_IN_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT
-                )
+                ).coerceAtLeast(FRAMES_PER_CHUNK * OUTPUT_CHANNELS * 2)
+
                 val recFormat = AudioFormat.Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(SAMPLE_RATE)
+                    .setSampleRate(sampleRate)
                     .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
                     .build()
 
                 val recorder = AudioRecord.Builder()
                     .setAudioPlaybackCaptureConfig(config)
                     .setAudioFormat(recFormat)
-                    .setBufferSizeInBytes(max(minInternalBuf, FRAMES_PER_CHUNK * OUTPUT_CHANNELS * 2 * 4))
+                    .setBufferSizeInBytes(max(minInternalBuf * 2, FRAMES_PER_CHUNK * OUTPUT_CHANNELS * 2 * 3))
                     .build()
 
                 if (recorder.state == AudioRecord.STATE_INITIALIZED) {
@@ -336,16 +410,17 @@ class GamingCaptureEngine(
         if (wantsMic) {
             try {
                 val minMicBuf = AudioRecord.getMinBufferSize(
-                    SAMPLE_RATE,
+                    sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT
-                )
+                ).coerceAtLeast(FRAMES_PER_CHUNK * 2)
+
                 val recorder = AudioRecord(
                     MediaRecorder.AudioSource.MIC,
-                    SAMPLE_RATE,
+                    sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                    max(minMicBuf, FRAMES_PER_CHUNK * 2 * 4)
+                    max(minMicBuf * 2, FRAMES_PER_CHUNK * 2 * 3)
                 )
                 if (recorder.state == AudioRecord.STATE_INITIALIZED) {
                     if (preferredMicDeviceId > 0) {
@@ -372,6 +447,42 @@ class GamingCaptureEngine(
                 Log.w(TAG, "RECORD_AUDIO permission missing for mic capture", e)
             } catch (e: Exception) {
                 Log.w(TAG, "Microphone capture unavailable", e)
+            }
+        }
+    }
+
+    /**
+     * Dedicated real-time blocking reader loop for a single AudioRecord stream.
+     * Prevents partial non-blocking reads from inserting zero-padding gaps or drift.
+     */
+    private fun runBlockingReaderLoop(
+        recorder: AudioRecord,
+        ring: ShortRingBuffer,
+        label: String
+    ) {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        } catch (_: Exception) {
+        }
+        val readBuf = ShortArray(READ_CHUNK_SAMPLES)
+        while (running.get()) {
+            val read = try {
+                recorder.read(readBuf, 0, readBuf.size, AudioRecord.READ_BLOCKING)
+            } catch (e: Exception) {
+                Log.w(TAG, "$label AudioRecord read stopped", e)
+                break
+            }
+            if (read > 0) {
+                if (muxerStarted && !paused.get()) {
+                    ring.write(readBuf, read)
+                }
+            } else if (read < 0) {
+                if (!running.get()) break
+                try {
+                    Thread.sleep(5L)
+                } catch (_: InterruptedException) {
+                    break
+                }
             }
         }
     }
@@ -406,16 +517,31 @@ class GamingCaptureEngine(
                         (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
                         !paused.get()
                     ) {
-                        val rawPtsUs = bufferInfo.presentationTimeUs
-                        if (firstVideoPtsUs < 0L) {
-                            firstVideoPtsUs = rawPtsUs
-                        }
-                        val adjustedPtsUs = (rawPtsUs - firstVideoPtsUs - (totalPausedNs / 1000L))
-                            .coerceAtLeast(0L)
-                        bufferInfo.presentationTimeUs = adjustedPtsUs
-
                         synchronized(muxerLock) {
-                            if (muxerStarted && videoTrackIndex >= 0) {
+                            if (muxerStarted && videoTrackIndex >= 0 && recordingOriginNs > 0L) {
+                                val rawPtsUs = bufferInfo.presentationTimeUs
+                                val currentPausedNs = totalPausedNs
+                                val currentElapsedUs =
+                                    ((System.nanoTime() - recordingOriginNs - currentPausedNs) / 1000L)
+                                        .coerceAtLeast(0L)
+
+                                if (firstVideoRawPtsUs < 0L) {
+                                    firstVideoRawPtsUs = rawPtsUs
+                                    firstVideoElapsedUs = currentElapsedUs
+                                    pausedAtFirstVideoNs = currentPausedNs
+                                }
+
+                                val deltaVideoUs = (rawPtsUs - firstVideoRawPtsUs) -
+                                    ((currentPausedNs - pausedAtFirstVideoNs) / 1000L)
+                                var adjustedPtsUs = (firstVideoElapsedUs + deltaVideoUs)
+                                    .coerceAtLeast(0L)
+
+                                if (adjustedPtsUs <= lastVideoPtsUs) {
+                                    adjustedPtsUs = lastVideoPtsUs + 1L
+                                }
+                                lastVideoPtsUs = adjustedPtsUs
+                                bufferInfo.presentationTimeUs = adjustedPtsUs
+
                                 encodedData.position(bufferInfo.offset)
                                 encodedData.limit(bufferInfo.offset + bufferInfo.size)
                                 try {
@@ -436,51 +562,109 @@ class GamingCaptureEngine(
     }
 
     private fun runAudioMixerLoop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        } catch (_: Exception) {
+        }
         val encoder = audioEncoder ?: return
         val bufferInfo = MediaCodec.BufferInfo()
         val internalShorts = ShortArray(FRAMES_PER_CHUNK * OUTPUT_CHANNELS)
         val micShorts = ShortArray(FRAMES_PER_CHUNK)
         val mixedBytes = ByteArray(FRAMES_PER_CHUNK * OUTPUT_CHANNELS * 2)
+        val silenceBytes = ByteArray(FRAMES_PER_CHUNK * OUTPUT_CHANNELS * 2)
 
-        val chunkDurationNs = (FRAMES_PER_CHUNK.toLong() * 1_000_000_000L) / SAMPLE_RATE.toLong()
-        var nextFrameNs = System.nanoTime()
+        var warmupFramesSent = 0L
         var totalFramesEncoded = 0L
 
         while (running.get()) {
-            // Pace strictly to real audio sample clock (~23.2 ms per 1024-frame stereo chunk)
-            val nowNs = System.nanoTime()
-            val sleepMs = (nextFrameNs - nowNs) / 1_000_000L
-            if (sleepMs > 1L) {
+            // Step 1: Before MediaMuxer starts, feed silent warmup frames solely to trigger
+            // INFO_OUTPUT_FORMAT_CHANGED on the AAC encoder. These frames use PTS < WARMUP_BASE_US
+            // and are cleanly discarded in drainAudioEncoder() so zero stale audio enters the MP4.
+            if (!muxerStarted) {
+                val inputIndex = try {
+                    encoder.dequeueInputBuffer(10_000L)
+                } catch (_: Exception) {
+                    -1
+                }
+                if (inputIndex >= 0 && warmupFramesSent < 8L) {
+                    val inputBuf = encoder.getInputBuffer(inputIndex)
+                    inputBuf?.clear()
+                    inputBuf?.put(silenceBytes)
+                    val warmupPtsUs = (warmupFramesSent * 1_000_000L) / sampleRate.toLong()
+                    encoder.queueInputBuffer(inputIndex, 0, silenceBytes.size, warmupPtsUs, 0)
+                    warmupFramesSent += FRAMES_PER_CHUNK.toLong()
+                }
+                drainAudioEncoder(encoder, bufferInfo)
                 try {
-                    Thread.sleep(sleepMs)
+                    Thread.sleep(10L)
                 } catch (_: InterruptedException) {
                     break
                 }
-            }
-            nextFrameNs += chunkDurationNs
-            if (System.nanoTime() - nextFrameNs > chunkDurationNs * 6L) {
-                nextFrameNs = System.nanoTime() + chunkDurationNs
+                continue
             }
 
-            // Always drain both AudioRecords so buffers stay fresh and never lag on unmute/resume
-            val internalRead = internalRecorder?.read(
-                internalShorts,
-                0,
-                internalShorts.size,
-                AudioRecord.READ_NON_BLOCKING
-            ) ?: 0
-            val micRead = micRecorder?.read(
-                micShorts,
-                0,
-                micShorts.size,
-                AudioRecord.READ_NON_BLOCKING
-            ) ?: 0
+            // Step 2: Reset timeline cleanly the exact moment MediaMuxer starts
+            if (resetAudioAfterMuxerStart.compareAndSet(true, false)) {
+                internalRing.clear()
+                micRing.clear()
+                totalFramesEncoded = 0L
+                lastAudioPtsUs = -1L
+            }
 
             if (paused.get()) {
                 onMicMeter(-60f, -60f)
                 onInternalMeter(-60f, -60f)
                 drainAudioEncoder(encoder, bufferInfo)
+                try {
+                    Thread.sleep(15L)
+                } catch (_: InterruptedException) {
+                    break
+                }
                 continue
+            }
+
+            if (clearRingsAfterResume.compareAndSet(true, false)) {
+                internalRing.clear()
+                micRing.clear()
+            }
+
+            // Step 3: Pace strictly against the shared monotonic recordingOriginNs clock.
+            // Wait until a full chunk duration has elapsed so both blocking readers have
+            // filled a complete 1024-frame chunk before encoding each AAC frame.
+            val elapsedUs = ((System.nanoTime() - recordingOriginNs - totalPausedNs) / 1000L)
+                .coerceAtLeast(0L)
+            val nextChunkEndUs = ((totalFramesEncoded + FRAMES_PER_CHUNK.toLong()) * 1_000_000L) / sampleRate.toLong()
+            val behindUs = elapsedUs - nextChunkEndUs
+
+            if (behindUs < 0L) {
+                val sleepMs = ((-behindUs) / 1000L).coerceIn(1L, 12L)
+                drainAudioEncoder(encoder, bufferInfo)
+                try {
+                    Thread.sleep(sleepMs)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                continue
+            }
+
+            // If severely behind (> 250 ms, e.g., extreme CPU stall), realign timeline
+            // to the video/wall clock so audio never stays permanently out of sync
+            if (behindUs > MAX_AUDIO_DRIFT_US) {
+                val targetFrames = (elapsedUs * sampleRate.toLong()) / 1_000_000L
+                totalFramesEncoded = targetFrames
+                internalRing.clear()
+                micRing.clear()
+            }
+
+            val intRead = if (internalRecorder != null) {
+                internalRing.read(internalShorts, internalShorts.size)
+            } else {
+                0
+            }
+            val micRead = if (micRecorder != null) {
+                micRing.read(micShorts, micShorts.size)
+            } else {
+                0
             }
 
             val intMutedNow = internalMuted
@@ -498,8 +682,8 @@ class GamingCaptureEngine(
                 val leftIdx = frame * 2
                 val rightIdx = leftIdx + 1
 
-                val rawIntL = if (leftIdx < internalRead) internalShorts[leftIdx].toInt() else 0
-                val rawIntR = if (rightIdx < internalRead) internalShorts[rightIdx].toInt() else 0
+                val rawIntL = if (leftIdx < intRead) internalShorts[leftIdx].toInt() else 0
+                val rawIntR = if (rightIdx < intRead) internalShorts[rightIdx].toInt() else 0
                 val rawMic = if (frame < micRead) micShorts[frame].toInt() else 0
 
                 // Independent software mute + gain for Internal Audio
@@ -521,8 +705,10 @@ class GamingCaptureEngine(
                     micSumSq += mic * mic
                 }
 
-                val mixL = (intL + mic).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
-                val mixR = (intR + mic).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                val mixL = (intL + mic).toInt()
+                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                val mixR = (intR + mic).toInt()
+                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
 
                 // Little-endian PCM 16-bit stereo
                 mixedBytes[byteIdx++] = (mixL.toInt() and 0xFF).toByte()
@@ -546,7 +732,7 @@ class GamingCaptureEngine(
                 val inputBuf = encoder.getInputBuffer(inputIndex)
                 inputBuf?.clear()
                 inputBuf?.put(mixedBytes)
-                val ptsUs = (totalFramesEncoded * 1_000_000L) / SAMPLE_RATE.toLong()
+                val ptsUs = WARMUP_BASE_US + (totalFramesEncoded * 1_000_000L) / sampleRate.toLong()
                 encoder.queueInputBuffer(inputIndex, 0, mixedBytes.size, ptsUs, 0)
                 totalFramesEncoded += FRAMES_PER_CHUNK.toLong()
             }
@@ -558,7 +744,7 @@ class GamingCaptureEngine(
         try {
             val eosIndex = encoder.dequeueInputBuffer(10_000L)
             if (eosIndex >= 0) {
-                val ptsUs = (totalFramesEncoded * 1_000_000L) / SAMPLE_RATE.toLong()
+                val ptsUs = WARMUP_BASE_US + (totalFramesEncoded * 1_000_000L) / sampleRate.toLong()
                 encoder.queueInputBuffer(eosIndex, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             }
         } catch (_: Exception) {
@@ -589,11 +775,20 @@ class GamingCaptureEngine(
                 }
                 outIndex >= 0 -> {
                     val encodedData = encoder.getOutputBuffer(outIndex)
-                    if (encodedData != null && bufferInfo.size > 0 &&
-                        (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                    val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                    val rawPtsUs = bufferInfo.presentationTimeUs
+                    if (encodedData != null && bufferInfo.size > 0 && !isConfig &&
+                        rawPtsUs >= WARMUP_BASE_US
                     ) {
                         synchronized(muxerLock) {
                             if (muxerStarted && audioTrackIndex >= 0) {
+                                var adjustedPtsUs = (rawPtsUs - WARMUP_BASE_US).coerceAtLeast(0L)
+                                if (adjustedPtsUs <= lastAudioPtsUs) {
+                                    adjustedPtsUs = lastAudioPtsUs + 1L
+                                }
+                                lastAudioPtsUs = adjustedPtsUs
+                                bufferInfo.presentationTimeUs = adjustedPtsUs
+
                                 encodedData.position(bufferInfo.offset)
                                 encodedData.limit(bufferInfo.offset + bufferInfo.size)
                                 try {
@@ -620,8 +815,17 @@ class GamingCaptureEngine(
         if (videoReady && audioReady) {
             try {
                 muxer?.start()
+                recordingOriginNs = System.nanoTime()
+                totalPausedNs = 0L
+                pauseStartNs = 0L
+                firstVideoRawPtsUs = -1L
+                firstVideoElapsedUs = 0L
+                pausedAtFirstVideoNs = 0L
+                lastVideoPtsUs = -1L
+                lastAudioPtsUs = -1L
+                resetAudioAfterMuxerStart.set(true)
                 muxerStarted = true
-                Log.d(TAG, "MediaMuxer started (video=$videoTrackIndex, audio=$audioTrackIndex)")
+                Log.d(TAG, "MediaMuxer started & clocks synced (video=$videoTrackIndex, audio=$audioTrackIndex)")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start MediaMuxer", e)
             }
@@ -633,11 +837,91 @@ class GamingCaptureEngine(
         return (20.0 * log10(amplitude / 32768.0)).toFloat().coerceIn(-60f, 0f)
     }
 
+    /**
+     * Thread-safe bounded PCM short ring buffer with overflow trimming
+     * so mic and internal audio stay tightly locked with bounded latency.
+     */
+    private class ShortRingBuffer(
+        private val capacity: Int,
+        private val maxQueuedSamples: Int,
+        private val trimToSamples: Int,
+        private val frameSize: Int = 1
+    ) {
+        private val data = ShortArray(capacity)
+        private var readPos = 0
+        private var writePos = 0
+        private var count = 0
+
+        @Synchronized
+        fun write(src: ShortArray, length: Int) {
+            val alignedLen = length - (length % frameSize)
+            if (alignedLen <= 0) return
+            val len = min(alignedLen, capacity - (capacity % frameSize))
+            val startOffset = alignedLen - len
+            if (count + len > maxQueuedSamples) {
+                var drop = (count + len - trimToSamples).coerceIn(0, count)
+                drop -= (drop % frameSize)
+                readPos = (readPos + drop) % capacity
+                count -= drop
+            }
+            for (i in 0 until len) {
+                data[writePos] = src[startOffset + i]
+                writePos = (writePos + 1) % capacity
+                if (count < capacity) {
+                    count++
+                } else {
+                    readPos = (readPos + 1) % capacity
+                }
+            }
+        }
+
+        @Synchronized
+        fun read(dst: ShortArray, requested: Int): Int {
+            var toRead = min(min(requested, dst.size), count)
+            toRead -= (toRead % frameSize)
+            for (i in 0 until toRead) {
+                dst[i] = data[readPos]
+                readPos = (readPos + 1) % capacity
+            }
+            count -= toRead
+            return toRead
+        }
+
+        @Synchronized
+        fun clear() {
+            readPos = 0
+            writePos = 0
+            count = 0
+        }
+    }
+
     companion object {
         private const val TAG = "GamingCaptureEngine"
-        private const val SAMPLE_RATE = 44100
         private const val OUTPUT_CHANNELS = 2
         private const val AUDIO_BITRATE = 128_000
         private const val FRAMES_PER_CHUNK = 1024
+        private const val READ_CHUNK_SAMPLES = 512
+        private const val MAX_RING_LATENCY_MS = 140
+        private const val TRIM_RING_LATENCY_MS = 60
+        private const val MAX_AUDIO_DRIFT_US = 250_000L
+        private const val WARMUP_BASE_US = 10_000_000L
+
+        private fun selectOptimalSampleRate(context: Context): Int {
+            return try {
+                val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                val nativeRate = audioManager
+                    ?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)
+                    ?.toIntOrNull() ?: 48000
+                val preferred = if (nativeRate == 48000 || nativeRate == 44100) nativeRate else 48000
+                val minBuf = AudioRecord.getMinBufferSize(
+                    preferred,
+                    AudioFormat.CHANNEL_IN_STEREO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                if (minBuf > 0) preferred else 44100
+            } catch (_: Exception) {
+                44100
+            }
+        }
     }
 }
