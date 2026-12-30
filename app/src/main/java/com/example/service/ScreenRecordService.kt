@@ -25,6 +25,8 @@ import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
@@ -34,6 +36,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.data.MicrophoneDetector
@@ -59,6 +62,29 @@ class ScreenRecordService : Service() {
     private var isMicMuted = false
     private var isStoppingRecording = false
     private var recordingFile: File? = null
+    private var activeTempFile: File? = null
+    private var activeFinalFile: File? = null
+    private var recordingStartElapsedMs = 0L
+    private var recordingWakeLock: PowerManager.WakeLock? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val storageWatchdog = object : Runnable {
+        override fun run() {
+            if (!isRecording) return
+            val storageDir = getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+            if (RecordingIntegrityGuard.isCriticallyLowSpace(storageDir)) {
+                Log.w("ScreenRecordService", "Low storage detected — finalizing MP4 safely")
+                stopRecordingAndMaybeKeepWidget("Stopped early to prevent corrupt video (low storage)")
+                return
+            }
+            if (RecordingIntegrityGuard.isFileApproachingMuxerLimit(activeTempFile)) {
+                Log.w("ScreenRecordService", "Approaching 3.6 GB MP4 cap — finalizing safely")
+                stopRecordingAndMaybeKeepWidget("Saved clip cleanly before max MP4 size limit")
+                return
+            }
+            mainHandler.postDelayed(this, 3_000L)
+        }
+    }
 
     private val mediaProjectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -221,6 +247,9 @@ class ScreenRecordService : Service() {
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         isMicMuted = _isMicMutedFlow.value
         createNotificationChannel()
+        RecordingIntegrityGuard.cleanupOrphanTempFiles(
+            getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -291,6 +320,12 @@ class ScreenRecordService : Service() {
                         } else if (!showWidget) {
                             removeFloatingWidget()
                         }
+                    } else {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        isServiceRunning = false
+                        if (!showWidget || !canShowOverlay()) {
+                            stopSelf()
+                        }
                     }
                 }
             }
@@ -347,6 +382,8 @@ class ScreenRecordService : Service() {
             .setContentText(content)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentIntent(pendingIntent)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(
                 if (isPaused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
                 if (isPaused) "Resume" else "Pause",
@@ -366,29 +403,39 @@ class ScreenRecordService : Service() {
 
     private fun startRecording(resultCode: Int, resultData: Intent): Boolean {
         return try {
+            val storageDir = getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+            if (storageDir != null && !storageDir.exists()) {
+                storageDir.mkdirs()
+            }
+            RecordingIntegrityGuard.cleanupOrphanTempFiles(storageDir)
+
+            if (!RecordingIntegrityGuard.hasEnoughSpaceToStart(storageDir)) {
+                showToast("Not enough free storage (need at least 60 MB) to record safely")
+                return false
+            }
+
             val mediaProjectionManager =
                 getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val projection = mediaProjectionManager.getMediaProjection(resultCode, resultData)
                 ?: throw IllegalStateException("MediaProjection returned null")
             mediaProjection = projection
-            projection.registerCallback(mediaProjectionCallback, Handler(Looper.getMainLooper()))
+            projection.registerCallback(mediaProjectionCallback, mainHandler)
 
             val dateFormat = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault())
-            val fileName = "Screenflow_${dateFormat.format(Date())}.mp4"
-            val storageDir = getExternalFilesDir(Environment.DIRECTORY_MOVIES)
-            if (storageDir != null && !storageDir.exists()) {
-                storageDir.mkdirs()
-            }
-            val outFile = File(storageDir, fileName)
-            recordingFile = outFile
+            val finalFile = File(storageDir, "Screenflow_${dateFormat.format(Date())}.mp4")
+            val tempFile = File(storageDir, "${finalFile.name}${RecordingIntegrityGuard.TEMP_SUFFIX}")
+            activeFinalFile = finalFile
+            activeTempFile = tempFile
+            recordingFile = finalFile
+            recordingStartElapsedMs = SystemClock.elapsedRealtime()
 
             // Prefer dual-stream GamingCaptureEngine on Android 10+ so Internal Game Audio
-            // and Microphone Audio are captured & muted completely independently!
+            // and Microphone Audio are captured, synced, & muted completely independently!
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val engine = GamingCaptureEngine(
                     context = this,
                     mediaProjection = projection,
-                    outputFile = outFile,
+                    outputFile = tempFile,
                     width = screenWidth,
                     height = screenHeight,
                     densityDpi = screenDensity,
@@ -401,7 +448,14 @@ class ScreenRecordService : Service() {
                     initialMicVolume = _micVolumeFlow.value,
                     initialInternalVolume = _internalVolumeFlow.value,
                     onMicMeter = { rmsDb, peakDb -> _liveMicDbFlow.value = rmsDb to peakDb },
-                    onInternalMeter = { rmsDb, peakDb -> _liveInternalDbFlow.value = rmsDb to peakDb }
+                    onInternalMeter = { rmsDb, peakDb -> _liveInternalDbFlow.value = rmsDb to peakDb },
+                    onWriteError = { msg ->
+                        mainHandler.post {
+                            if (isRecording) {
+                                stopRecordingAndMaybeKeepWidget(msg)
+                            }
+                        }
+                    }
                 )
                 if (engine.start()) {
                     gamingEngine = engine
@@ -417,14 +471,24 @@ class ScreenRecordService : Service() {
                     isPaused = false
                     _isRecordingFlow.value = true
                     _isPausedFlow.value = false
+                    acquireRecordingWakeLock()
+                    mainHandler.removeCallbacks(storageWatchdog)
+                    mainHandler.postDelayed(storageWatchdog, 3_000L)
                     updateNotification()
                     updateFloatingWidgetAppearance()
-                    Log.d("ScreenRecordService", "Dual-stream recording started: ${outFile.absolutePath}")
+                    Log.d("ScreenRecordService", "Synced anti-corrupt recording started: ${tempFile.name}")
                     return true
+                } else {
+                    try {
+                        if (tempFile.exists()) tempFile.delete()
+                    } catch (_: Exception) {
+                    }
                 }
             }
 
             // Fallback for Android 9 and older (or devices where MediaCodec init failed)
+            val fallbackTemp = File(storageDir, "${finalFile.name}${RecordingIntegrityGuard.TEMP_SUFFIX}")
+            activeTempFile = fallbackTemp
             mediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 MediaRecorder(this)
             } else {
@@ -439,11 +503,22 @@ class ScreenRecordService : Service() {
                 setVideoEncoder(MediaRecorder.VideoEncoder.H264)
                 if (audioSourceMode == 1 || audioSourceMode == 3) {
                     setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    setAudioSamplingRate(48000)
+                    setAudioChannels(2)
+                    setAudioEncodingBitRate(128000)
                 }
                 setVideoEncodingBitRate(bitrate)
                 setVideoFrameRate(frameRate)
                 setVideoSize(screenWidth, screenHeight)
-                setOutputFile(outFile.absolutePath)
+                setOutputFile(fallbackTemp.absolutePath)
+                setOnErrorListener { _, what, extra ->
+                    Log.e("ScreenRecordService", "MediaRecorder error what=$what extra=$extra")
+                    mainHandler.post {
+                        if (isRecording) {
+                            stopRecordingAndMaybeKeepWidget("Stopped safely after recorder error")
+                        }
+                    }
+                }
                 if ((audioSourceMode == 1 || audioSourceMode == 3) &&
                     preferredMicDeviceId > 0 &&
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
@@ -473,14 +548,18 @@ class ScreenRecordService : Service() {
             )
 
             mediaRecorder?.start()
+            recordingStartElapsedMs = SystemClock.elapsedRealtime()
             isRecording = true
             isPaused = false
             _isRecordingFlow.value = true
             _isPausedFlow.value = false
+            acquireRecordingWakeLock()
+            mainHandler.removeCallbacks(storageWatchdog)
+            mainHandler.postDelayed(storageWatchdog, 3_000L)
             applyMicMute(_isMicMutedFlow.value)
             updateNotification()
             updateFloatingWidgetAppearance()
-            Log.d("ScreenRecordService", "Fallback recording started: ${outFile.absolutePath}")
+            Log.d("ScreenRecordService", "Fallback recording started: ${fallbackTemp.name}")
             true
         } catch (e: Exception) {
             Log.e("ScreenRecordService", "Failed to start recording", e)
@@ -526,8 +605,8 @@ class ScreenRecordService : Service() {
         }
     }
 
-    private fun stopRecordingAndMaybeKeepWidget() {
-        releaseRecordingResources()
+    private fun stopRecordingAndMaybeKeepWidget(reasonMessage: String? = null) {
+        releaseRecordingResources(reasonMessage)
         stopForeground(STOP_FOREGROUND_REMOVE)
         isServiceRunning = false
 
@@ -539,25 +618,47 @@ class ScreenRecordService : Service() {
         }
     }
 
-    private fun releaseRecordingResources() {
+    private fun releaseRecordingResources(reasonMessage: String? = null) {
         if (isStoppingRecording) return
         isStoppingRecording = true
+        mainHandler.removeCallbacks(storageWatchdog)
+
+        val tempToFinalize = activeTempFile
+        val finalTarget = activeFinalFile
+        val elapsedSinceStartMs = if (recordingStartElapsedMs > 0L) {
+            SystemClock.elapsedRealtime() - recordingStartElapsedMs
+        } else {
+            0L
+        }
+        val wasRecordingActive = isRecording
+        var encoderCleanStop = true
+
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && gamingEngine != null) {
-                gamingEngine?.stopAndRelease()
+                encoderCleanStop = gamingEngine?.stopAndRelease() ?: false
                 gamingEngine = null
             }
 
             if (mediaRecorder != null) {
-                if (isRecording) {
+                if (wasRecordingActive && elapsedSinceStartMs >= 800L) {
                     try {
                         mediaRecorder?.stop()
                     } catch (e: Exception) {
+                        encoderCleanStop = false
                         Log.e("ScreenRecordService", "Error stopping MediaRecorder", e)
                     }
+                } else if (wasRecordingActive) {
+                    encoderCleanStop = false
+                    Log.w("ScreenRecordService", "Recording shorter than 800ms — skipping corrupt fallback stop")
                 }
-                mediaRecorder?.reset()
-                mediaRecorder?.release()
+                try {
+                    mediaRecorder?.reset()
+                } catch (_: Exception) {
+                }
+                try {
+                    mediaRecorder?.release()
+                } catch (_: Exception) {
+                }
                 mediaRecorder = null
             }
 
@@ -573,9 +674,44 @@ class ScreenRecordService : Service() {
                 projection.stop()
             }
             mediaProjection = null
+
+            // Atomically verify MP4 container, tracks, and duration before exposing in Gallery
+            if (wasRecordingActive && tempToFinalize != null && finalTarget != null) {
+                if (encoderCleanStop && tempToFinalize.exists()) {
+                    when (val outcome = RecordingIntegrityGuard.finalizeRecording(tempToFinalize, finalTarget)) {
+                        is RecordingIntegrityGuard.FinalizeOutcome.Saved -> {
+                            showToast(reasonMessage ?: "Recording saved & verified")
+                        }
+                        is RecordingIntegrityGuard.FinalizeOutcome.Discarded -> {
+                            showToast(
+                                reasonMessage ?: "Stopped too early — prevented corrupt video"
+                            )
+                        }
+                    }
+                } else {
+                    try {
+                        if (tempToFinalize.exists()) tempToFinalize.delete()
+                    } catch (_: Exception) {
+                    }
+                    if (reasonMessage != null) {
+                        showToast(reasonMessage)
+                    } else if (wasRecordingActive) {
+                        showToast("Recording too short — prevented corrupt video")
+                    }
+                }
+            } else if (tempToFinalize != null && tempToFinalize.exists()) {
+                try {
+                    tempToFinalize.delete()
+                } catch (_: Exception) {
+                }
+            }
         } catch (e: Exception) {
             Log.e("ScreenRecordService", "Error stopping recording", e)
         } finally {
+            releaseRecordingWakeLock()
+            activeTempFile = null
+            activeFinalFile = null
+            recordingStartElapsedMs = 0L
             isRecording = false
             isPaused = false
             _isRecordingFlow.value = false
@@ -584,6 +720,45 @@ class ScreenRecordService : Service() {
             _liveInternalDbFlow.value = -60f to -60f
             isStoppingRecording = false
             updateFloatingWidgetAppearance()
+        }
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun acquireRecordingWakeLock() {
+        try {
+            if (recordingWakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                recordingWakeLock = pm?.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "Screenflow::RecordingWakeLock"
+                )?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (recordingWakeLock?.isHeld == false) {
+                recordingWakeLock?.acquire()
+            }
+        } catch (e: Exception) {
+            Log.w("ScreenRecordService", "Could not acquire recording wake lock", e)
+        }
+    }
+
+    private fun releaseRecordingWakeLock() {
+        try {
+            if (recordingWakeLock?.isHeld == true) {
+                recordingWakeLock?.release()
+            }
+        } catch (e: Exception) {
+            Log.w("ScreenRecordService", "Could not release recording wake lock", e)
+        }
+    }
+
+    private fun showToast(message: String) {
+        mainHandler.post {
+            try {
+                Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -881,8 +1056,20 @@ class ScreenRecordService : Service() {
         _isWidgetVisibleFlow.value = false
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep active foreground recording alive if the app UI is swiped away mid-game!
+        if (isRecording) {
+            Log.d("ScreenRecordService", "App UI removed from recents — foreground recording stays active")
+            super.onTaskRemoved(rootIntent)
+            return
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        mainHandler.removeCallbacks(storageWatchdog)
         releaseRecordingResources()
+        releaseRecordingWakeLock()
         removeFloatingWidget()
         isServiceRunning = false
         super.onDestroy()

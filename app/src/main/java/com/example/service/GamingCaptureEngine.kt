@@ -63,7 +63,8 @@ class GamingCaptureEngine(
     initialMicVolume: Float,
     initialInternalVolume: Float,
     private val onMicMeter: (rmsDb: Float, peakDb: Float) -> Unit = { _, _ -> },
-    private val onInternalMeter: (rmsDb: Float, peakDb: Float) -> Unit = { _, _ -> }
+    private val onInternalMeter: (rmsDb: Float, peakDb: Float) -> Unit = { _, _ -> },
+    private val onWriteError: (String) -> Unit = {}
 ) {
     private val evenWidth = (width.coerceAtLeast(320) and 1.inv())
     private val evenHeight = (height.coerceAtLeast(320) and 1.inv())
@@ -85,6 +86,14 @@ class GamingCaptureEngine(
     private val paused = AtomicBoolean(false)
     private val resetAudioAfterMuxerStart = AtomicBoolean(false)
     private val clearRingsAfterResume = AtomicBoolean(false)
+    private val resyncVideoOnResume = AtomicBoolean(false)
+    private val writeErrorOccurred = AtomicBoolean(false)
+
+    @Volatile
+    private var writtenVideoSamples = 0L
+
+    @Volatile
+    private var writtenAudioSamples = 0L
 
     private val wantsMic = audioSourceMode == 1 || audioSourceMode == 3
     private val wantsInternal = audioSourceMode == 2 || audioSourceMode == 3
@@ -167,6 +176,10 @@ class GamingCaptureEngine(
             paused.set(false)
             resetAudioAfterMuxerStart.set(false)
             clearRingsAfterResume.set(false)
+            resyncVideoOnResume.set(false)
+            writeErrorOccurred.set(false)
+            writtenVideoSamples = 0L
+            writtenAudioSamples = 0L
             recordingOriginNs = 0L
             pauseStartNs = 0L
             totalPausedNs = 0L
@@ -226,12 +239,13 @@ class GamingCaptureEngine(
                 totalPausedNs += (System.nanoTime() - pauseStartNs).coerceAtLeast(0L)
                 pauseStartNs = 0L
             }
+            resyncVideoOnResume.set(true)
             clearRingsAfterResume.set(true)
             Log.d(TAG, "Resumed capture")
         }
     }
 
-    fun stopAndRelease() {
+    fun stopAndRelease(): Boolean {
         val wasRunning = running.getAndSet(false)
         paused.set(false)
 
@@ -315,13 +329,21 @@ class GamingCaptureEngine(
         }
         audioEncoder = null
 
+        var muxerCleanStop = false
         synchronized(muxerLock) {
-            if (muxerStarted) {
+            if (muxerStarted && writtenVideoSamples > 0L && !writeErrorOccurred.get()) {
                 try {
                     muxer?.stop()
+                    muxerCleanStop = true
                 } catch (e: Exception) {
                     Log.w(TAG, "Muxer stop warning", e)
+                    muxerCleanStop = false
                 }
+            } else if (muxerStarted) {
+                Log.w(
+                    TAG,
+                    "Skipped muxer.stop() (videoSamples=$writtenVideoSamples, writeError=${writeErrorOccurred.get()})"
+                )
             }
             try {
                 muxer?.release()
@@ -332,10 +354,11 @@ class GamingCaptureEngine(
             videoTrackIndex = -1
             audioTrackIndex = -1
         }
+        return muxerCleanStop && writtenVideoSamples > 0L
     }
 
     private fun setupVideoEncoder() {
-        val format = MediaFormat.createVideoFormat(
+        val primaryFormat = MediaFormat.createVideoFormat(
             MediaFormat.MIMETYPE_VIDEO_AVC,
             evenWidth,
             evenHeight
@@ -347,9 +370,61 @@ class GamingCaptureEngine(
             setInteger(MediaFormat.KEY_BIT_RATE, videoBitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(
+                MediaFormat.KEY_BITRATE_MODE,
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+            )
+            setInteger(MediaFormat.KEY_OPERATING_RATE, frameRate)
+            setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time encoder priority for smooth game FPS
+            // Repeat last frame during static screens/menus so MediaMuxer starts immediately
+            // and video track duration matches audio continuously without drift.
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+            // Disable B-frames so decode order equals presentation order (zero reordering skew)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
         }
         videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-            configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            try {
+                configure(primaryFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (e: Exception) {
+                Log.w(TAG, "Retrying video encoder config with safe gaming defaults", e)
+                val safeFormat = MediaFormat.createVideoFormat(
+                    MediaFormat.MIMETYPE_VIDEO_AVC,
+                    evenWidth,
+                    evenHeight
+                ).apply {
+                    setInteger(
+                        MediaFormat.KEY_COLOR_FORMAT,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                    )
+                    setInteger(MediaFormat.KEY_BIT_RATE, videoBitrate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, frameRate)
+                    setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+                }
+                try {
+                    configure(safeFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                } catch (e2: Exception) {
+                    Log.w(TAG, "Retrying video encoder config with baseline parameters", e2)
+                    val baselineFormat = MediaFormat.createVideoFormat(
+                        MediaFormat.MIMETYPE_VIDEO_AVC,
+                        evenWidth,
+                        evenHeight
+                    ).apply {
+                        setInteger(
+                            MediaFormat.KEY_COLOR_FORMAT,
+                            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                        )
+                        setInteger(MediaFormat.KEY_BIT_RATE, videoBitrate)
+                        setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
+                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    }
+                    configure(baselineFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
+            }
         }
     }
 
@@ -392,7 +467,7 @@ class GamingCaptureEngine(
                 val recorder = AudioRecord.Builder()
                     .setAudioPlaybackCaptureConfig(config)
                     .setAudioFormat(recFormat)
-                    .setBufferSizeInBytes(max(minInternalBuf * 2, FRAMES_PER_CHUNK * OUTPUT_CHANNELS * 2 * 3))
+                    .setBufferSizeInBytes(max(minInternalBuf * 4, FRAMES_PER_CHUNK * OUTPUT_CHANNELS * 2 * 8))
                     .build()
 
                 if (recorder.state == AudioRecord.STATE_INITIALIZED) {
@@ -420,7 +495,7 @@ class GamingCaptureEngine(
                     sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                    max(minMicBuf * 2, FRAMES_PER_CHUNK * 2 * 3)
+                    max(minMicBuf * 4, FRAMES_PER_CHUNK * 2 * 8)
                 )
                 if (recorder.state == AudioRecord.STATE_INITIALIZED) {
                     if (preferredMicDeviceId > 0) {
@@ -488,6 +563,10 @@ class GamingCaptureEngine(
     }
 
     private fun runVideoDrainLoop() {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+        } catch (_: Exception) {
+        }
         val encoder = videoEncoder ?: return
         val bufferInfo = MediaCodec.BufferInfo()
 
@@ -525,9 +604,9 @@ class GamingCaptureEngine(
                                     ((System.nanoTime() - recordingOriginNs - currentPausedNs) / 1000L)
                                         .coerceAtLeast(0L)
 
-                                if (firstVideoRawPtsUs < 0L) {
+                                if (firstVideoRawPtsUs < 0L || resyncVideoOnResume.compareAndSet(true, false)) {
                                     firstVideoRawPtsUs = rawPtsUs
-                                    firstVideoElapsedUs = currentElapsedUs
+                                    firstVideoElapsedUs = max(currentElapsedUs, lastVideoPtsUs + 1L)
                                     pausedAtFirstVideoNs = currentPausedNs
                                 }
 
@@ -546,8 +625,12 @@ class GamingCaptureEngine(
                                 encodedData.limit(bufferInfo.offset + bufferInfo.size)
                                 try {
                                     muxer?.writeSampleData(videoTrackIndex, encodedData, bufferInfo)
+                                    writtenVideoSamples++
                                 } catch (e: Exception) {
-                                    Log.w(TAG, "Video writeSampleData warning", e)
+                                    Log.e(TAG, "Video writeSampleData failed", e)
+                                    if (writeErrorOccurred.compareAndSet(false, true)) {
+                                        onWriteError("Video write error — stopping safely")
+                                    }
                                 }
                             }
                         }
@@ -657,12 +740,12 @@ class GamingCaptureEngine(
             }
 
             val intRead = if (internalRecorder != null) {
-                internalRing.read(internalShorts, internalShorts.size)
+                internalRing.readAlignedChunk(internalShorts, FRAMES_PER_CHUNK)
             } else {
                 0
             }
             val micRead = if (micRecorder != null) {
-                micRing.read(micShorts, micShorts.size)
+                micRing.readAlignedChunk(micShorts, FRAMES_PER_CHUNK)
             } else {
                 0
             }
@@ -793,8 +876,12 @@ class GamingCaptureEngine(
                                 encodedData.limit(bufferInfo.offset + bufferInfo.size)
                                 try {
                                     muxer?.writeSampleData(audioTrackIndex, encodedData, bufferInfo)
+                                    writtenAudioSamples++
                                 } catch (e: Exception) {
-                                    Log.w(TAG, "Audio writeSampleData warning", e)
+                                    Log.e(TAG, "Audio writeSampleData failed", e)
+                                    if (writeErrorOccurred.compareAndSet(false, true)) {
+                                        onWriteError("Audio write error — stopping safely")
+                                    }
                                 }
                             }
                         }
@@ -887,6 +974,68 @@ class GamingCaptureEngine(
             return toRead
         }
 
+        /**
+         * Reads [targetFrames] full frames into [dst], smoothly compensating for small
+         * hardware clock crystal skew (+/- a few samples) via linear frame interpolation
+         * instead of zero-padding clicks or dropping large audio chunks.
+         */
+        @Synchronized
+        fun readAlignedChunk(dst: ShortArray, targetFrames: Int): Int {
+            val availableFrames = count / frameSize
+            if (availableFrames <= 0) return 0
+
+            val targetQueueFrames = targetFrames * 2
+            val consumeFrames = when {
+                // Fast hardware clock building up extra queue: gently absorb 1..4 extra frames
+                availableFrames > targetFrames + targetQueueFrames -> {
+                    val excess = availableFrames - (targetFrames + targetQueueFrames)
+                    (targetFrames + min(8, max(1, excess / 4))).coerceAtMost(availableFrames)
+                }
+                // Exact nominal chunk ready
+                availableFrames >= targetFrames -> targetFrames
+                // Slight clock lag: smoothly stretch >=75% chunk without clicks or dropouts
+                availableFrames >= (targetFrames * 3) / 4 -> availableFrames
+                // Genuine brief stream startup/silence gap: deliver raw frames
+                else -> availableFrames
+            }
+
+            if (consumeFrames == targetFrames) {
+                return read(dst, targetFrames * frameSize)
+            }
+
+            // Copy consumeFrames directly from ring into scratch tail, or resample in-place
+            val temp = ShortArray(consumeFrames * frameSize)
+            for (i in 0 until consumeFrames * frameSize) {
+                temp[i] = data[readPos]
+                readPos = (readPos + 1) % capacity
+            }
+            count -= consumeFrames * frameSize
+
+            if (consumeFrames < (targetFrames * 3) / 4) {
+                System.arraycopy(temp, 0, dst, 0, temp.size)
+                return temp.size
+            }
+
+            // Smooth linear interpolation from consumeFrames -> targetFrames per channel
+            val srcMax = (consumeFrames - 1).coerceAtLeast(1)
+            val dstMax = (targetFrames - 1).coerceAtLeast(1)
+            for (f in 0 until targetFrames) {
+                val srcPos = (f.toFloat() * srcMax) / dstMax
+                val idx0 = srcPos.toInt().coerceIn(0, srcMax)
+                val idx1 = (idx0 + 1).coerceAtMost(srcMax)
+                val frac = srcPos - idx0
+                for (ch in 0 until frameSize) {
+                    val s0 = temp[idx0 * frameSize + ch].toFloat()
+                    val s1 = temp[idx1 * frameSize + ch].toFloat()
+                    dst[f * frameSize + ch] = (s0 + (s1 - s0) * frac)
+                        .toInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
+                }
+            }
+            return targetFrames * frameSize
+        }
+
         @Synchronized
         fun clear() {
             readPos = 0
@@ -901,9 +1050,9 @@ class GamingCaptureEngine(
         private const val AUDIO_BITRATE = 128_000
         private const val FRAMES_PER_CHUNK = 1024
         private const val READ_CHUNK_SAMPLES = 512
-        private const val MAX_RING_LATENCY_MS = 140
-        private const val TRIM_RING_LATENCY_MS = 60
-        private const val MAX_AUDIO_DRIFT_US = 250_000L
+        private const val MAX_RING_LATENCY_MS = 110
+        private const val TRIM_RING_LATENCY_MS = 50
+        private const val MAX_AUDIO_DRIFT_US = 120_000L
         private const val WARMUP_BASE_US = 10_000_000L
 
         private fun selectOptimalSampleRate(context: Context): Int {
