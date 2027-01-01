@@ -14,8 +14,11 @@ class RecordingsRepository(private val context: Context) {
         val list = mutableListOf<RecordingItem>()
         val storageDir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
         if (storageDir != null && storageDir.exists()) {
-            // Automatically clean up any abandoned temp recordings from interrupted sessions
-            RecordingIntegrityGuard.cleanupOrphanTempFiles(storageDir)
+            // Never delete active staging .mp4.tmp files while a recording is in progress!
+            val activeTempPath = com.example.service.ScreenRecordService.activeTempFilePath
+            if (!com.example.service.ScreenRecordService.isRecordingFlow.value) {
+                RecordingIntegrityGuard.cleanupOrphanTempFiles(storageDir, excludePath = activeTempPath)
+            }
 
             val files = storageDir.listFiles { file ->
                 file.isFile && file.extension.lowercase() == "mp4"
@@ -25,11 +28,15 @@ class RecordingsRepository(private val context: Context) {
                 if (!validation.isValid) {
                     return@forEach
                 }
-                val uri = FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    file
-                )
+                val uri = try {
+                    FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        file
+                    )
+                } catch (_: Exception) {
+                    return@forEach
+                }
                 list.add(
                     RecordingItem(
                         id = file.lastModified(),

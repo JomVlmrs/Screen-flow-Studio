@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -66,6 +67,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.audio.MicFilterParams
 import com.example.data.AudioSourceMode
 import com.example.data.CaptureOrientation
 import com.example.data.RecorderSettings
@@ -123,7 +125,10 @@ class MainActivity : ComponentActivity() {
             }
             // Only send if widget isn't already explicitly hidden by the user this session
             if (!widgetDismissedByUser && currentShowFloatingPref) {
-                startService(showIntent)
+                try {
+                    startService(showIntent)
+                } catch (_: Exception) {
+                }
             }
         }
     }
@@ -136,7 +141,10 @@ class MainActivity : ComponentActivity() {
         val serviceIntent = Intent(this, ScreenRecordService::class.java).apply {
             action = if (show) ScreenRecordService.ACTION_SHOW_WIDGET else ScreenRecordService.ACTION_HIDE_WIDGET
         }
-        startService(serviceIntent)
+        try {
+            startService(serviceIntent)
+        } catch (_: Exception) {
+        }
     }
 
     private fun startScreenRecordService(
@@ -157,8 +165,15 @@ class MainActivity : ComponentActivity() {
             CaptureOrientation.PORTRAIT -> false
             CaptureOrientation.AUTO -> metrics.widthPixels >= metrics.heightPixels
         }
+        val latestSettings = viewModel.settings.value
         val outWidth = if (useLandscape) longEdge else shortEdge
         val outHeight = if (useLandscape) shortEdge else longEdge
+        ScreenRecordService.setMicFilters(this, MicFilterParams.fromSettings(latestSettings))
+        ScreenRecordService.setMixVolumes(
+            this,
+            latestSettings.micVolume.coerceIn(0f, 1f),
+            latestSettings.internalAudioVolume.coerceIn(0f, 1f)
+        )
         val serviceIntent = Intent(this, ScreenRecordService::class.java).apply {
             action = ScreenRecordService.ACTION_START
             putExtra(ScreenRecordService.EXTRA_RESULT_CODE, resultCode)
@@ -166,15 +181,18 @@ class MainActivity : ComponentActivity() {
             putExtra(ScreenRecordService.EXTRA_WIDTH, outWidth)
             putExtra(ScreenRecordService.EXTRA_HEIGHT, outHeight)
             putExtra(ScreenRecordService.EXTRA_DENSITY, metrics.densityDpi)
-            putExtra(ScreenRecordService.EXTRA_BITRATE, settings.bitrateMbps * 1000 * 1000)
-            putExtra(ScreenRecordService.EXTRA_FRAMERATE, settings.frameRate)
-            putExtra(ScreenRecordService.EXTRA_SHOW_WIDGET, settings.showFloatingWidget)
-            putExtra(ScreenRecordService.EXTRA_PREFERRED_MIC_ID, settings.selectedMicDeviceId)
-            putExtra(ScreenRecordService.EXTRA_MIC_VOLUME, settings.micVolume.coerceIn(0f, 1f))
-            putExtra(ScreenRecordService.EXTRA_INTERNAL_VOLUME, settings.internalAudioVolume.coerceIn(0f, 1f))
+            putExtra(ScreenRecordService.EXTRA_BITRATE, latestSettings.bitrateMbps * 1000 * 1000)
+            putExtra(ScreenRecordService.EXTRA_AUDIO_BITRATE_KBPS, latestSettings.audioBitrateKbps)
+            putExtra(ScreenRecordService.EXTRA_KEYFRAME_INTERVAL_SEC, latestSettings.keyframeIntervalSec)
+            putExtra(ScreenRecordService.EXTRA_FRAMERATE, latestSettings.frameRate)
+            putExtra(ScreenRecordService.EXTRA_SHOW_WIDGET, latestSettings.showFloatingWidget)
+            putExtra(ScreenRecordService.EXTRA_SHAKE_TO_STOP, latestSettings.shakeToStop)
+            putExtra(ScreenRecordService.EXTRA_PREFERRED_MIC_ID, latestSettings.selectedMicDeviceId)
+            putExtra(ScreenRecordService.EXTRA_MIC_VOLUME, latestSettings.micVolume.coerceIn(0f, 1f))
+            putExtra(ScreenRecordService.EXTRA_INTERNAL_VOLUME, latestSettings.internalAudioVolume.coerceIn(0f, 1f))
             putExtra(
                 ScreenRecordService.EXTRA_AUDIO_MODE,
-                when (settings.audioSource) {
+                when (latestSettings.audioSource) {
                     AudioSourceMode.MUTED -> 0
                     AudioSourceMode.MIC_ONLY -> 1
                     AudioSourceMode.INTERNAL_ONLY -> 2
@@ -203,6 +221,35 @@ class MainActivity : ComponentActivity() {
         // Keep ViewModel recordings list fresh whenever recording stops from widget or notification
         LaunchedEffect(serviceIsRecording) {
             viewModel.setRecordingState(serviceIsRecording)
+        }
+
+        // Keep microphone filter parameters synced immediately before and during recording
+        val micFilterSnapshot = remember(
+            settings.noiseSuppressionEnabled,
+            settings.noiseSuppressionMethod,
+            settings.noiseGateEnabled,
+            settings.noiseGateOpenThreshold,
+            settings.noiseGateCloseThreshold,
+            settings.compressorEnabled,
+            settings.compressorRatio,
+            settings.compressorThreshold,
+            settings.limiterEnabled,
+            settings.limiterThreshold,
+            settings.equalizerBassBoost,
+            settings.equalizerTrebleBoost,
+            settings.gainDb
+        ) {
+            MicFilterParams.fromSettings(settings)
+        }
+        LaunchedEffect(micFilterSnapshot) {
+            ScreenRecordService.setMicFilters(context, micFilterSnapshot)
+        }
+        // Keep persisted mic and internal audio volumes synced to ScreenRecordService from launch
+        LaunchedEffect(settings.micVolume) {
+            ScreenRecordService.setMicVolume(context, settings.micVolume)
+        }
+        LaunchedEffect(settings.internalAudioVolume) {
+            ScreenRecordService.setInternalVolume(context, settings.internalAudioVolume)
         }
 
         val navController = rememberNavController()
@@ -261,43 +308,71 @@ class MainActivity : ComponentActivity() {
         val mediaProjectionLauncher = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.StartActivityForResult()
         ) { result ->
-            if (result.resultCode == RESULT_OK && result.data != null) {
+            val data = result.data
+            if (result.resultCode == RESULT_OK && data != null) {
                 pendingResultCode = result.resultCode
-                pendingResultData = result.data
+                pendingResultData = data
 
                 if (settings.countdownSeconds > 0) {
+                    ScreenRecordService.setPreparingRecording(true)
                     countdownValue = settings.countdownSeconds
                     showCountdown = true
                 } else {
-                    startScreenRecordService(pendingResultCode, pendingResultData!!, settings, viewModel)
+                    ScreenRecordService.setPreparingRecording(true)
+                    startScreenRecordService(result.resultCode, data, settings, viewModel)
                 }
+            } else {
+                ScreenRecordService.setPreparingRecording(false)
             }
         }
 
         val permissionLauncher = rememberLauncherForActivityResult(
             contract = ActivityResultContracts.RequestMultiplePermissions()
         ) { permissions ->
-            val micGranted = permissions[Manifest.permission.RECORD_AUDIO] ?: true
-            if (micGranted) {
+            val needsMic = settings.audioSource == AudioSourceMode.MIC_ONLY ||
+                settings.audioSource == AudioSourceMode.MIC_AND_INTERNAL
+            val micGranted = permissions[Manifest.permission.RECORD_AUDIO] ?: false
+            if (!needsMic || micGranted) {
                 val projectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 mediaProjectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+            } else {
+                ScreenRecordService.setPreparingRecording(false)
+                Toast.makeText(
+                    context,
+                    "Microphone permission is needed for this audio mode",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        val launchOverlayPermission: () -> Unit = {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            try {
+                overlayPermissionLauncher.launch(intent)
+            } catch (_: Exception) {
             }
         }
 
         val triggerStartRecording: () -> Unit = {
-            if (settings.showFloatingWidget && !Settings.canDrawOverlays(context)) {
-                val intent = Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                )
-                overlayPermissionLauncher.launch(intent)
+            ScreenRecordService.setPreparingRecording(true)
+            val needsMic = settings.audioSource == AudioSourceMode.MIC_ONLY ||
+                settings.audioSource == AudioSourceMode.MIC_AND_INTERNAL
+            val permissions = mutableListOf<String>()
+            if (needsMic) {
+                permissions.add(Manifest.permission.RECORD_AUDIO)
             }
-
-            val permissions = mutableListOf(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 permissions.add(Manifest.permission.POST_NOTIFICATIONS)
             }
-            permissionLauncher.launch(permissions.toTypedArray())
+            if (permissions.isNotEmpty()) {
+                permissionLauncher.launch(permissions.toTypedArray())
+            } else {
+                val projectionManager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                mediaProjectionLauncher.launch(projectionManager.createScreenCaptureIntent())
+            }
         }
 
         // Automatically show the floating widget when the app opens (or when toggled ON)
@@ -344,13 +419,20 @@ class MainActivity : ComponentActivity() {
 
         val handleSettingsUpdate: (RecorderSettings) -> RecorderSettings = { newSettings ->
             val toggledWidgetOn = !settings.showFloatingWidget && newSettings.showFloatingWidget
+            val shakeChanged = settings.shakeToStop != newSettings.shakeToStop
             viewModel.updateSettings { newSettings }
+            if (shakeChanged) {
+                ScreenRecordService.setShakeToStop(context, newSettings.shakeToStop)
+            }
             if (toggledWidgetOn && !Settings.canDrawOverlays(context)) {
                 val intent = Intent(
                     Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                     Uri.parse("package:$packageName")
                 )
-                overlayPermissionLauncher.launch(intent)
+                try {
+                    overlayPermissionLauncher.launch(intent)
+                } catch (_: Exception) {
+                }
             }
             newSettings
         }
@@ -416,24 +498,33 @@ class MainActivity : ComponentActivity() {
                             contentPadding = innerPadding,
                             onStartRecordingClick = triggerStartRecording,
                             onPauseRecordingClick = {
-                                val pauseIntent = Intent(context, ScreenRecordService::class.java).apply {
-                                    action = ScreenRecordService.ACTION_PAUSE
+                                try {
+                                    val pauseIntent = Intent(context, ScreenRecordService::class.java).apply {
+                                        action = ScreenRecordService.ACTION_PAUSE
+                                    }
+                                    context.startService(pauseIntent)
+                                } catch (_: Exception) {
                                 }
-                                context.startService(pauseIntent)
                             },
                             onResumeRecordingClick = {
-                                val resumeIntent = Intent(context, ScreenRecordService::class.java).apply {
-                                    action = ScreenRecordService.ACTION_RESUME
+                                try {
+                                    val resumeIntent = Intent(context, ScreenRecordService::class.java).apply {
+                                        action = ScreenRecordService.ACTION_RESUME
+                                    }
+                                    context.startService(resumeIntent)
+                                } catch (_: Exception) {
                                 }
-                                context.startService(resumeIntent)
                             },
                             onStopRecordingClick = {
-                                val stopIntent = Intent(context, ScreenRecordService::class.java).apply {
-                                    action = ScreenRecordService.ACTION_STOP
+                                try {
+                                    val stopIntent = Intent(context, ScreenRecordService::class.java).apply {
+                                        action = ScreenRecordService.ACTION_STOP
+                                    }
+                                    context.startService(stopIntent)
+                                } catch (_: Exception) {
                                 }
-                                context.startService(stopIntent)
-                                viewModel.setRecordingState(false)
                             },
+                            onRequestOverlayPermission = launchOverlayPermission,
                             onUpdateSettings = handleSettingsUpdate,
                             onNavigateToMixer = { navigateTopLevel("mixer") },
                             onNavigateToMicFilters = { navigateTopLevel("mic_filters") },
@@ -446,6 +537,9 @@ class MainActivity : ComponentActivity() {
                             settings = settings,
                             contentPadding = innerPadding,
                             onUpdateSettings = handleSettingsUpdate,
+                            onUpdateSettingsTransform = { transform ->
+                                viewModel.updateSettings(transform)
+                            },
                             onNavigateToMicFilters = { navigateTopLevel("mic_filters") },
                             onBackClick = { navigateTopLevel("home") }
                         )
@@ -516,7 +610,12 @@ class MainActivity : ComponentActivity() {
                         countdownValue--
                     } else {
                         showCountdown = false
-                        startScreenRecordService(pendingResultCode, pendingResultData!!, settings, viewModel)
+                        val data = pendingResultData
+                        if (data != null) {
+                            startScreenRecordService(pendingResultCode, data, settings, viewModel)
+                        } else {
+                            ScreenRecordService.setPreparingRecording(false)
+                        }
                     }
                 }
 

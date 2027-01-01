@@ -106,7 +106,7 @@ fun MicFiltersScreen(
             },
             text = {
                 Text(
-                    text = "Microphone filters have been calibrated for crisp studio vocals:\n\n• RNNoise AI Suppression\n• Noise Gate: -32 dB / -40 dB\n• Compressor: 4.0:1 @ -18 dB\n• Limiter: -2.0 dB ceiling\n• EQ: +3.0 dB Bass · +4.0 dB Treble\n• Gain: +2.0 dB",
+                    text = "Microphone filters have been calibrated for clean, buzz-free vocals:\n\n• Hum Filter: Voice Clean (80 Hz)\n• Noise Gate: -34 dB / -42 dB\n• Compressor: 3.0:1 @ -18 dB\n• Limiter: -2.0 dB ceiling\n• EQ: +1.5 dB Bass · +1.0 dB Treble\n• Gain: +1.0 dB",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -216,18 +216,18 @@ fun MicFiltersScreen(
                                 onUpdateSettings(
                                     settings.copy(
                                         noiseSuppressionEnabled = true,
-                                        noiseSuppressionMethod = "RNNoise (High Quality)",
+                                        noiseSuppressionMethod = "Voice Clean (80 Hz)",
                                         noiseGateEnabled = true,
-                                        noiseGateOpenThreshold = -32f,
-                                        noiseGateCloseThreshold = -40f,
+                                        noiseGateOpenThreshold = -34f,
+                                        noiseGateCloseThreshold = -42f,
                                         compressorEnabled = true,
-                                        compressorRatio = 4.0f,
+                                        compressorRatio = 3.0f,
                                         compressorThreshold = -18f,
                                         limiterEnabled = true,
                                         limiterThreshold = -2.0f,
-                                        equalizerBassBoost = 3.0f,
-                                        equalizerTrebleBoost = 4.0f,
-                                        gainDb = 2.0f
+                                        equalizerBassBoost = 1.5f,
+                                        equalizerTrebleBoost = 1.0f,
+                                        gainDb = 1.0f
                                     )
                                 )
                                 showOptimizedDialog = true
@@ -259,23 +259,26 @@ fun MicFiltersScreen(
                 switchTag = "filter_noise_suppression_switch"
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val isStrongCut = settings.noiseSuppressionMethod.contains("120") ||
+                        settings.noiseSuppressionMethod.contains("Strong") ||
+                        settings.noiseSuppressionMethod.contains("Speex")
                     FilterChip(
-                        selected = settings.noiseSuppressionMethod.contains("RNNoise"),
+                        selected = !isStrongCut,
                         onClick = {
-                            onUpdateSettings(settings.copy(noiseSuppressionMethod = "RNNoise (High Quality)"))
+                            onUpdateSettings(settings.copy(noiseSuppressionMethod = "Voice Clean (80 Hz)"))
                         },
-                        label = { Text("RNNoise (AI)") },
+                        label = { Text("Clean (80 Hz)") },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
                             selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
                         )
                     )
                     FilterChip(
-                        selected = settings.noiseSuppressionMethod.contains("Speex"),
+                        selected = isStrongCut,
                         onClick = {
-                            onUpdateSettings(settings.copy(noiseSuppressionMethod = "Speex (Low CPU)"))
+                            onUpdateSettings(settings.copy(noiseSuppressionMethod = "Strong Cut (120 Hz)"))
                         },
-                        label = { Text("Speex (Light)") },
+                        label = { Text("Strong (120 Hz)") },
                         colors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
                             selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
@@ -298,18 +301,29 @@ fun MicFiltersScreen(
                 LabeledFilterSlider(
                     label = "Open Threshold",
                     valueText = "${settings.noiseGateOpenThreshold.toInt()} dB",
-                    value = settings.noiseGateOpenThreshold,
-                    range = -60f..0f,
+                    value = settings.noiseGateOpenThreshold.coerceIn(-58f, -6f),
+                    range = -58f..-6f,
                     accentColor = MaterialTheme.colorScheme.primary,
-                    onValueChange = { onUpdateSettings(settings.copy(noiseGateOpenThreshold = it)) }
+                    onValueChange = { nextOpen ->
+                        val safeClose = settings.noiseGateCloseThreshold.coerceAtMost(nextOpen - 2f)
+                        onUpdateSettings(
+                            settings.copy(
+                                noiseGateOpenThreshold = nextOpen,
+                                noiseGateCloseThreshold = safeClose
+                            )
+                        )
+                    }
                 )
                 LabeledFilterSlider(
                     label = "Close Threshold",
                     valueText = "${settings.noiseGateCloseThreshold.toInt()} dB",
-                    value = settings.noiseGateCloseThreshold,
-                    range = -60f..0f,
+                    value = settings.noiseGateCloseThreshold.coerceIn(-66f, -8f),
+                    range = -66f..-8f,
                     accentColor = MaterialTheme.colorScheme.primary,
-                    onValueChange = { onUpdateSettings(settings.copy(noiseGateCloseThreshold = it)) }
+                    onValueChange = { nextClose ->
+                        val safeClose = nextClose.coerceAtMost(settings.noiseGateOpenThreshold - 2f)
+                        onUpdateSettings(settings.copy(noiseGateCloseThreshold = safeClose))
+                    }
                 )
             }
 
@@ -378,7 +392,7 @@ fun MicFiltersScreen(
                     )
                     Column {
                         Text(
-                            text = "3-Band Equalizer (EQ)",
+                            text = "2-Band Equalizer (EQ)",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -393,8 +407,8 @@ fun MicFiltersScreen(
                 LabeledFilterSlider(
                     label = "Bass Boost",
                     valueText = "${if (settings.equalizerBassBoost >= 0) "+" else ""}${String.format(Locale.US, "%.1f", settings.equalizerBassBoost)} dB",
-                    value = settings.equalizerBassBoost,
-                    range = -10f..15f,
+                    value = settings.equalizerBassBoost.coerceIn(-6f, 6f),
+                    range = -6f..6f,
                     accentColor = MaterialTheme.colorScheme.primary,
                     onValueChange = { onUpdateSettings(settings.copy(equalizerBassBoost = it)) }
                 )
@@ -402,8 +416,8 @@ fun MicFiltersScreen(
                 LabeledFilterSlider(
                     label = "Treble Boost",
                     valueText = "${if (settings.equalizerTrebleBoost >= 0) "+" else ""}${String.format(Locale.US, "%.1f", settings.equalizerTrebleBoost)} dB",
-                    value = settings.equalizerTrebleBoost,
-                    range = -10f..15f,
+                    value = settings.equalizerTrebleBoost.coerceIn(-6f, 6f),
+                    range = -6f..6f,
                     accentColor = MaterialTheme.colorScheme.primary,
                     onValueChange = { onUpdateSettings(settings.copy(equalizerTrebleBoost = it)) }
                 )
@@ -437,8 +451,8 @@ fun MicFiltersScreen(
                 LabeledFilterSlider(
                     label = "Gain Level",
                     valueText = "${if (settings.gainDb >= 0) "+" else ""}${String.format(Locale.US, "%.1f", settings.gainDb)} dB",
-                    value = settings.gainDb,
-                    range = -10f..30f,
+                    value = settings.gainDb.coerceIn(-12f, 12f),
+                    range = -12f..12f,
                     accentColor = MaterialTheme.colorScheme.secondary,
                     onValueChange = { onUpdateSettings(settings.copy(gainDb = it)) }
                 )

@@ -37,6 +37,7 @@ import com.example.audio.METER_FLOOR_DB
 import com.example.audio.dbToMeterNorm
 import com.example.audio.formatDbReadout
 import com.example.ui.theme.MonoFontFamily
+import kotlin.math.roundToInt
 
 /**
  * Horizontal broadcast-style dBFS meter bar with green (-60..-20 dB),
@@ -226,7 +227,7 @@ fun BroadcastMixerChannel(
     footerContent: (@Composable () -> Unit)? = null
 ) {
     val safeVol = volume.coerceIn(0f, 1f)
-    val percent = (safeVol * 100).toInt().coerceIn(0, 100)
+    val percent = (safeVol * 100f).roundToInt().coerceIn(0, 100)
     val effectiveMute = !isSourceOff && (isMuted || percent == 0)
     val meterInactive = isSourceOff || effectiveMute
     val dbText = if (isSourceOff) {

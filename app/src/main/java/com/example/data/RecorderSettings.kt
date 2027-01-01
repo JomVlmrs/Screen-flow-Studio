@@ -5,6 +5,8 @@ data class RecorderSettings(
     val resolutionHeight: Int = 1080,
     val frameRate: Int = 60,
     val bitrateMbps: Int = 12,
+    val audioBitrateKbps: Int = 192,
+    val keyframeIntervalSec: Int = 2,
     val countdownSeconds: Int = 3,
     val captureOrientation: CaptureOrientation = CaptureOrientation.LANDSCAPE,
     val gameProfile: GameProfile = GameProfile.ESPORTS,
@@ -19,17 +21,17 @@ data class RecorderSettings(
 
     // Professional Microphone Filters
     val noiseSuppressionEnabled: Boolean = true,
-    val noiseSuppressionMethod: String = "RNNoise (High Quality)",
+    val noiseSuppressionMethod: String = "Voice Clean (80 Hz)",
     val noiseGateEnabled: Boolean = false,
-    val noiseGateOpenThreshold: Float = -32f,
-    val noiseGateCloseThreshold: Float = -40f,
+    val noiseGateOpenThreshold: Float = -34f,
+    val noiseGateCloseThreshold: Float = -42f,
     val compressorEnabled: Boolean = false,
-    val compressorRatio: Float = 4.0f,
+    val compressorRatio: Float = 3.0f,
     val compressorThreshold: Float = -18f,
     val limiterEnabled: Boolean = true,
     val limiterThreshold: Float = -2.0f,
-    val equalizerBassBoost: Float = 2.0f,
-    val equalizerTrebleBoost: Float = 3.0f,
+    val equalizerBassBoost: Float = 0.0f,
+    val equalizerTrebleBoost: Float = 0.0f,
     val gainDb: Float = 0.0f
 )
 
@@ -70,3 +72,100 @@ enum class AudioPreset(val label: String, val shortLabel: String, val descriptio
     STREAMER("Streamer Mode", "Streamer", "Mic 80% · Game 80%"),
     CUSTOM("Custom Mode", "Custom", "Manual audio mix")
 }
+
+/**
+ * One-tap studio capture scenes for gaming sessions, YouTube videos, Shorts, and tutorials.
+ */
+enum class StudioScene(
+    val label: String,
+    val specLabel: String,
+    val orientation: CaptureOrientation,
+    val profile: GameProfile,
+    val audioSource: AudioSourceMode,
+    val micVolume: Float,
+    val internalVolume: Float,
+    val audioPreset: AudioPreset,
+    val audioBitrateKbps: Int,
+    val keyframeIntervalSec: Int
+) {
+    YOUTUBE_GAMEPLAY(
+        label = "YouTube 16:9",
+        specLabel = "1080p60 · Both",
+        orientation = CaptureOrientation.LANDSCAPE,
+        profile = GameProfile.ESPORTS,
+        audioSource = AudioSourceMode.MIC_AND_INTERNAL,
+        micVolume = 0.4f,
+        internalVolume = 1.0f,
+        audioPreset = AudioPreset.YOUTUBER,
+        audioBitrateKbps = 192,
+        keyframeIntervalSec = 2
+    ),
+    SHORTS_VERTICAL(
+        label = "Shorts 9:16",
+        specLabel = "Vertical 60 · Both",
+        orientation = CaptureOrientation.PORTRAIT,
+        profile = GameProfile.ESPORTS,
+        audioSource = AudioSourceMode.MIC_AND_INTERNAL,
+        micVolume = 0.8f,
+        internalVolume = 0.8f,
+        audioPreset = AudioPreset.STREAMER,
+        audioBitrateKbps = 192,
+        keyframeIntervalSec = 1
+    ),
+    CLEAN_GAMEPLAY(
+        label = "Clean Game",
+        specLabel = "1080p60 · No Mic",
+        orientation = CaptureOrientation.LANDSCAPE,
+        profile = GameProfile.ULTRA,
+        audioSource = AudioSourceMode.INTERNAL_ONLY,
+        micVolume = 0.0f,
+        internalVolume = 1.0f,
+        audioPreset = AudioPreset.CUSTOM,
+        audioBitrateKbps = 256,
+        keyframeIntervalSec = 2
+    ),
+    VOICEOVER(
+        label = "Tutorial",
+        specLabel = "1080p30 · Mic",
+        orientation = CaptureOrientation.LANDSCAPE,
+        profile = GameProfile.BALANCED,
+        audioSource = AudioSourceMode.MIC_ONLY,
+        micVolume = 1.0f,
+        internalVolume = 0.0f,
+        audioPreset = AudioPreset.CUSTOM,
+        audioBitrateKbps = 192,
+        keyframeIntervalSec = 2
+    );
+
+    fun matches(settings: RecorderSettings): Boolean {
+        val expectedFps = if (this == VOICEOVER) 30 else profile.fps
+        val expectedW = if (orientation == CaptureOrientation.PORTRAIT) profile.shortEdge else profile.longEdge
+        val expectedH = if (orientation == CaptureOrientation.PORTRAIT) profile.longEdge else profile.shortEdge
+        return settings.captureOrientation == orientation &&
+            settings.resolutionWidth == expectedW &&
+            settings.resolutionHeight == expectedH &&
+            settings.frameRate == expectedFps &&
+            settings.audioSource == audioSource
+    }
+
+    fun applyTo(current: RecorderSettings): RecorderSettings {
+        val isPortrait = orientation == CaptureOrientation.PORTRAIT
+        val targetFps = if (this == VOICEOVER) 30 else profile.fps
+        val targetBitrate = if (this == VOICEOVER) 8 else profile.bitrateMbps
+        return current.copy(
+            captureOrientation = orientation,
+            gameProfile = profile,
+            resolutionWidth = if (isPortrait) profile.shortEdge else profile.longEdge,
+            resolutionHeight = if (isPortrait) profile.longEdge else profile.shortEdge,
+            frameRate = targetFps,
+            bitrateMbps = targetBitrate,
+            audioBitrateKbps = audioBitrateKbps,
+            keyframeIntervalSec = keyframeIntervalSec,
+            audioSource = audioSource,
+            micVolume = micVolume,
+            internalAudioVolume = internalVolume,
+            audioPreset = audioPreset
+        )
+    }
+}
+

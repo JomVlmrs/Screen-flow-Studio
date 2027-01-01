@@ -95,8 +95,10 @@ import androidx.compose.ui.unit.dp
 import com.example.audio.LiveMicMonitor
 import com.example.audio.METER_CEIL_DB
 import com.example.audio.METER_FLOOR_DB
+import com.example.audio.MicFilterParams
 import com.example.audio.MonitorStatus
 import com.example.audio.dbToMeterNorm
+import com.example.audio.volumeSliderToGain
 import com.example.data.AudioPreset
 import com.example.data.AudioSourceMode
 import com.example.data.MicCategory
@@ -109,6 +111,7 @@ import com.example.ui.components.StudioCard
 import com.example.ui.components.StudioSectionHeader
 import kotlinx.coroutines.delay
 import kotlin.math.log10
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -117,7 +120,10 @@ fun AudioMixerScreen(
     onUpdateSettings: (RecorderSettings) -> RecorderSettings,
     onNavigateToMicFilters: () -> Unit,
     onBackClick: () -> Unit,
-    contentPadding: PaddingValues = PaddingValues(0.dp)
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+    onUpdateSettingsTransform: ((RecorderSettings) -> RecorderSettings) -> Unit = { transform ->
+        onUpdateSettings(transform(settings))
+    }
 ) {
     val context = LocalContext.current
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
@@ -152,11 +158,13 @@ fun AudioMixerScreen(
 
     // Keep saved deviceId aligned if a previously chosen mic gets re-plugged with a new Android device ID
     LaunchedEffect(activeMic?.canonicalKey, activeMic?.deviceId) {
-        if (activeMic != null &&
-            settings.selectedMicKey == activeMic.canonicalKey &&
-            settings.selectedMicDeviceId != activeMic.deviceId
+        val mic = activeMic ?: return@LaunchedEffect
+        if (settings.selectedMicKey == mic.canonicalKey &&
+            settings.selectedMicDeviceId != mic.deviceId
         ) {
-            onUpdateSettings(settings.copy(selectedMicDeviceId = activeMic.deviceId))
+            onUpdateSettingsTransform { current ->
+                current.copy(selectedMicDeviceId = mic.deviceId)
+            }
         }
     }
 
@@ -171,6 +179,8 @@ fun AudioMixerScreen(
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
     val isRecording by ScreenRecordService.isRecordingFlow.collectAsState()
+    val isPreparingRecording by ScreenRecordService.isPreparingRecordingFlow.collectAsState()
+    val isCaptureBusy = isRecording || isPreparingRecording
     val micMonitor = remember { LiveMicMonitor(context.applicationContext) }
     val micMeter by micMonitor.meterState.collectAsState()
     var liveMonitorEnabled by remember { mutableStateOf(true) }
@@ -215,18 +225,27 @@ fun AudioMixerScreen(
         }
     }
 
-    // Independent internal audio mute state synced with ScreenRecordService dual-stream engine
+    // Independent internal audio & microphone mute states synced with ScreenRecordService dual-stream engine
     val isInternalMuted by ScreenRecordService.isInternalMutedFlow.collectAsState()
     val liveRecMicDb by ScreenRecordService.liveMicDbFlow.collectAsState()
     val liveRecInternalDb by ScreenRecordService.liveInternalDbFlow.collectAsState()
+    var lastNonZeroMicVol by remember { mutableFloatStateOf(if (safeMicVol > 0.01f) safeMicVol else 0.4f) }
     var lastNonZeroInternalVol by remember { mutableFloatStateOf(if (safeInternalVol > 0.01f) safeInternalVol else 0.8f) }
+    LaunchedEffect(safeMicVol) {
+        if (safeMicVol > 0.01f) {
+            lastNonZeroMicVol = safeMicVol
+        }
+    }
     LaunchedEffect(safeInternalVol) {
         if (safeInternalVol > 0.01f) {
             lastNonZeroInternalVol = safeInternalVol
         }
     }
-    LaunchedEffect(safeMicVol, safeInternalVol) {
-        ScreenRecordService.setMixVolumes(context, safeMicVol, safeInternalVol)
+    LaunchedEffect(safeMicVol) {
+        ScreenRecordService.setMicVolume(context, safeMicVol)
+    }
+    LaunchedEffect(safeInternalVol) {
+        ScreenRecordService.setInternalVolume(context, safeInternalVol)
     }
 
     // Real device STREAM_MUSIC volume + playback activity tracking
@@ -262,7 +281,8 @@ fun AudioMixerScreen(
         }
     }
 
-    LaunchedEffect(audioManager) {
+    LaunchedEffect(audioManager, isScreenResumed) {
+        if (!isScreenResumed) return@LaunchedEffect
         while (true) {
             deviceMusicVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
             isMusicPlaying = audioManager.isMusicActive
@@ -275,11 +295,12 @@ fun AudioMixerScreen(
     val internalEnabledBySource = settings.audioSource == AudioSourceMode.INTERNAL_ONLY ||
         settings.audioSource == AudioSourceMode.MIC_AND_INTERNAL
 
-    // Keep post-fader gain, mute, and Hear My Voice playback synced immediately
+    // Keep post-fader gain, mute, DSP filters, and Hear My Voice playback synced immediately
     SideEffect {
         micMonitor.gainMultiplier = safeMicVol
         micMonitor.isMuted = isMicMuted || !micEnabledBySource
-        micMonitor.monitorAudioOutput = hearMyVoice && liveMonitorEnabled && micEnabledBySource && !isRecording
+        micMonitor.filterParams = MicFilterParams.fromSettings(settings)
+        micMonitor.monitorAudioOutput = hearMyVoice && liveMonitorEnabled && micEnabledBySource && !isCaptureBusy
     }
 
     // Pause/resume real AudioRecord monitoring safely with Activity lifecycle
@@ -307,22 +328,22 @@ fun AudioMixerScreen(
         }
     }
 
-    LaunchedEffect(hasMicPermission, liveMonitorEnabled, micEnabledBySource, isScreenResumed, isRecording, activeMic?.deviceId) {
+    LaunchedEffect(hasMicPermission, liveMonitorEnabled, micEnabledBySource, isScreenResumed, isCaptureBusy, activeMic?.deviceId) {
         when {
             !micEnabledBySource -> {
                 hearMyVoice = false
                 micMonitor.stop()
             }
             !hasMicPermission -> micMonitor.setStatus(MonitorStatus.PERMISSION_REQUIRED)
-            isRecording -> micMonitor.setStatus(MonitorStatus.BUSY_RECORDING)
+            isCaptureBusy -> micMonitor.setStatus(MonitorStatus.BUSY_RECORDING)
             !liveMonitorEnabled || !isScreenResumed -> micMonitor.stop()
             else -> micMonitor.start(scope, activeMic?.deviceId ?: -1)
         }
     }
 
     val deviceMusicRatio = (deviceMusicVol.toFloat() / deviceMusicMax.toFloat()).coerceIn(0f, 1f)
-    val effectiveInternalGain = if (isInternalMuted) 0f else (safeInternalVol * deviceMusicRatio).coerceIn(0f, 1f)
-    val internalDb = if (effectiveInternalGain > 0.001f) {
+    val effectiveInternalGain = if (isInternalMuted) 0f else (volumeSliderToGain(safeInternalVol) * deviceMusicRatio).coerceIn(0f, 1f)
+    val internalDb = if (effectiveInternalGain > 0.0005f) {
         (20.0 * log10(effectiveInternalGain.toDouble())).toFloat().coerceIn(METER_FLOOR_DB, METER_CEIL_DB)
     } else {
         METER_FLOOR_DB
@@ -433,9 +454,9 @@ fun AudioMixerScreen(
                                     .weight(1f)
                                     .testTag("mixer_audio_source_${mode.name.lowercase()}"),
                                 onClick = {
-                                    onUpdateSettings(
-                                        settings.copy(audioSource = mode)
-                                    )
+                                    onUpdateSettingsTransform { current ->
+                                        current.copy(audioSource = mode)
+                                    }
                                 }
                             )
                         }
@@ -460,14 +481,15 @@ fun AudioMixerScreen(
                         .weight(1f)
                         .testTag("preset_youtuber"),
                     onClick = {
-                        onUpdateSettings(
-                            settings.copy(
+                        ScreenRecordService.setMixVolumes(context, 0.4f, 1.0f)
+                        onUpdateSettingsTransform { current ->
+                            current.copy(
                                 audioPreset = AudioPreset.YOUTUBER,
                                 micVolume = 0.4f,
                                 internalAudioVolume = 1.0f,
                                 audioSource = AudioSourceMode.MIC_AND_INTERNAL
                             )
-                        )
+                        }
                     }
                 )
                 ProfilePresetCard(
@@ -481,14 +503,15 @@ fun AudioMixerScreen(
                         .weight(1f)
                         .testTag("preset_streamer"),
                     onClick = {
-                        onUpdateSettings(
-                            settings.copy(
+                        ScreenRecordService.setMixVolumes(context, 0.8f, 0.8f)
+                        onUpdateSettingsTransform { current ->
+                            current.copy(
                                 audioPreset = AudioPreset.STREAMER,
                                 micVolume = 0.8f,
                                 internalAudioVolume = 0.8f,
                                 audioSource = AudioSourceMode.MIC_AND_INTERNAL
                             )
-                        )
+                        }
                     }
                 )
             }
@@ -499,7 +522,7 @@ fun AudioMixerScreen(
                 trailing = {
                     val liveActive = micEnabledBySource && micMeter.status == MonitorStatus.ACTIVE && liveMonitorEnabled
                     SpecPill(
-                        label = if (liveActive) "LIVE · MAX 100%" else "MAX 100%",
+                        label = if (liveActive) "LIVE · ${settings.audioBitrateKbps}k AAC" else "${settings.audioBitrateKbps}k AAC",
                         leadingDotColor = when {
                             !micEnabledBySource && !internalEnabledBySource -> MaterialTheme.colorScheme.onSurfaceVariant
                             micEnabledBySource && isMicMuted -> MaterialTheme.colorScheme.error
@@ -569,24 +592,46 @@ fun AudioMixerScreen(
                     muteTag = "mic_fader_mute_button",
                     onToggleMute = {
                         if (!micEnabledBySource) {
-                            val nextSource = if (internalEnabledBySource) {
-                                AudioSourceMode.MIC_AND_INTERNAL
-                            } else {
-                                AudioSourceMode.MIC_ONLY
+                            onUpdateSettingsTransform { current ->
+                                val hasInternal = current.audioSource == AudioSourceMode.INTERNAL_ONLY ||
+                                    current.audioSource == AudioSourceMode.MIC_AND_INTERNAL
+                                current.copy(
+                                    audioSource = if (hasInternal) {
+                                        AudioSourceMode.MIC_AND_INTERNAL
+                                    } else {
+                                        AudioSourceMode.MIC_ONLY
+                                    }
+                                )
                             }
-                            onUpdateSettings(settings.copy(audioSource = nextSource))
                             setMicMuted(false)
+                        } else if (isMicMuted || safeMicVol <= 0.001f) {
+                            setMicMuted(false)
+                            if (safeMicVol <= 0.001f) {
+                                val restored = lastNonZeroMicVol.coerceIn(0.1f, 1f)
+                                ScreenRecordService.setMicVolume(context, restored)
+                                onUpdateSettingsTransform { current ->
+                                    current.copy(
+                                        micVolume = restored,
+                                        audioPreset = AudioPreset.CUSTOM
+                                    )
+                                }
+                            }
                         } else {
-                            setMicMuted(!isMicMuted)
+                            setMicMuted(true)
                         }
                     },
-                    onVolumeChange = {
-                        onUpdateSettings(
-                            settings.copy(
-                                micVolume = it.coerceIn(0f, 1f),
+                    onVolumeChange = { nextVol ->
+                        val clamped = nextVol.coerceIn(0f, 1f)
+                        ScreenRecordService.setMicVolume(context, clamped)
+                        if (clamped > 0.01f && isMicMuted) {
+                            setMicMuted(false)
+                        }
+                        onUpdateSettingsTransform { current ->
+                            current.copy(
+                                micVolume = clamped,
                                 audioPreset = AudioPreset.CUSTOM
                             )
-                        )
+                        }
                     },
                     footerContent = {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -649,8 +694,8 @@ fun AudioMixerScreen(
                                             }
                                         }
                                         Switch(
-                                            checked = hearMyVoice && !isRecording,
-                                            enabled = !isRecording,
+                                            checked = hearMyVoice && !isCaptureBusy,
+                                            enabled = !isCaptureBusy,
                                             onCheckedChange = { enabled ->
                                                 if (enabled) {
                                                     if (!hasMicPermission) {
@@ -721,7 +766,7 @@ fun AudioMixerScreen(
                                             color = MaterialTheme.colorScheme.primary
                                         )
                                     }
-                                } else if (!isRecording) {
+                                } else if (!isCaptureBusy) {
                                     TextButton(
                                         onClick = {
                                             val next = !liveMonitorEnabled
@@ -762,7 +807,7 @@ fun AudioMixerScreen(
                     recInternalActive || isMusicPlaying -> MaterialTheme.colorScheme.primary
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 }
-                val deviceVolPct = (deviceMusicRatio * 100).toInt().coerceIn(0, 100)
+                val deviceVolPct = (deviceMusicRatio * 100f).roundToInt().coerceIn(0, 100)
                 val dispIntRmsNorm = if (!internalEnabledBySource) 0f else if (recInternalActive) dbToMeterNorm(liveRecInternalDb.first) else if (isMusicPlaying) internalNorm else internalNorm * 0.35f
                 val dispIntPeakNorm = if (!internalEnabledBySource) 0f else if (recInternalActive) dbToMeterNorm(liveRecInternalDb.second) else internalNorm
                 val dispIntPeakDb = if (!internalEnabledBySource) METER_FLOOR_DB else if (recInternalActive) liveRecInternalDb.second else internalDb
@@ -794,37 +839,46 @@ fun AudioMixerScreen(
                     muteTag = "internal_fader_mute_button",
                     onToggleMute = {
                         if (!internalEnabledBySource) {
-                            val nextSource = if (micEnabledBySource) {
-                                AudioSourceMode.MIC_AND_INTERNAL
-                            } else {
-                                AudioSourceMode.INTERNAL_ONLY
+                            onUpdateSettingsTransform { current ->
+                                val hasMic = current.audioSource == AudioSourceMode.MIC_ONLY ||
+                                    current.audioSource == AudioSourceMode.MIC_AND_INTERNAL
+                                current.copy(
+                                    audioSource = if (hasMic) {
+                                        AudioSourceMode.MIC_AND_INTERNAL
+                                    } else {
+                                        AudioSourceMode.INTERNAL_ONLY
+                                    }
+                                )
                             }
-                            onUpdateSettings(settings.copy(audioSource = nextSource))
                             ScreenRecordService.setInternalMuted(context, false)
                         } else if (isInternalMuted || safeInternalVol <= 0.001f) {
                             ScreenRecordService.setInternalMuted(context, false)
                             if (safeInternalVol <= 0.001f) {
-                                onUpdateSettings(
-                                    settings.copy(
-                                        internalAudioVolume = lastNonZeroInternalVol.coerceIn(0.1f, 1f),
+                                val restored = lastNonZeroInternalVol.coerceIn(0.1f, 1f)
+                                ScreenRecordService.setInternalVolume(context, restored)
+                                onUpdateSettingsTransform { current ->
+                                    current.copy(
+                                        internalAudioVolume = restored,
                                         audioPreset = AudioPreset.CUSTOM
                                     )
-                                )
+                                }
                             }
                         } else {
                             ScreenRecordService.setInternalMuted(context, true)
                         }
                     },
-                    onVolumeChange = {
-                        if (it > 0.01f && isInternalMuted) {
+                    onVolumeChange = { nextVol ->
+                        val clamped = nextVol.coerceIn(0f, 1f)
+                        ScreenRecordService.setInternalVolume(context, clamped)
+                        if (clamped > 0.01f && isInternalMuted) {
                             ScreenRecordService.setInternalMuted(context, false)
                         }
-                        onUpdateSettings(
-                            settings.copy(
-                                internalAudioVolume = it.coerceIn(0f, 1f),
+                        onUpdateSettingsTransform { current ->
+                            current.copy(
+                                internalAudioVolume = clamped,
                                 audioPreset = AudioPreset.CUSTOM
                             )
-                        )
+                        }
                     },
                     footerContent = {
                         Text(
@@ -941,12 +995,12 @@ fun AudioMixerScreen(
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
                                     .clickable {
-                                        onUpdateSettings(
-                                            settings.copy(
+                                        onUpdateSettingsTransform { current ->
+                                            current.copy(
                                                 selectedMicKey = mic.canonicalKey,
                                                 selectedMicDeviceId = mic.deviceId
                                             )
-                                        )
+                                        }
                                     }
                                     .testTag("detected_mic_item_$idx")
                             ) {
@@ -965,12 +1019,12 @@ fun AudioMixerScreen(
                                         RadioButton(
                                             selected = isSelected,
                                             onClick = {
-                                                onUpdateSettings(
-                                                    settings.copy(
+                                                onUpdateSettingsTransform { current ->
+                                                    current.copy(
                                                         selectedMicKey = mic.canonicalKey,
                                                         selectedMicDeviceId = mic.deviceId
                                                     )
-                                                )
+                                                }
                                             },
                                             colors = RadioButtonDefaults.colors(
                                                 selectedColor = if (isMicMuted) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
@@ -1013,12 +1067,12 @@ fun AudioMixerScreen(
                                     IconButton(
                                         onClick = {
                                             if (!isSelected) {
-                                                onUpdateSettings(
-                                                    settings.copy(
+                                                onUpdateSettingsTransform { current ->
+                                                    current.copy(
                                                         selectedMicKey = mic.canonicalKey,
                                                         selectedMicDeviceId = mic.deviceId
                                                     )
-                                                )
+                                                }
                                             }
                                             setMicMuted(!isMicMuted)
                                         },

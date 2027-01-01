@@ -1,5 +1,6 @@
 package com.example.service
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Notification
@@ -9,10 +10,16 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioManager
@@ -38,7 +45,10 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.example.MainActivity
+import com.example.audio.MicFilterParams
 import com.example.data.MicrophoneDetector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -47,7 +57,9 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.sqrt
 
 class ScreenRecordService : Service() {
 
@@ -69,6 +81,7 @@ class ScreenRecordService : Service() {
     private var activeSegmentStartMs = 0L
     private var recordingWakeLock: PowerManager.WakeLock? = null
 
+    private val watchdogExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val timerTicker = object : Runnable {
         override fun run() {
@@ -80,25 +93,77 @@ class ScreenRecordService : Service() {
                 _elapsedSecondsFlow.value = secs
                 timerTextView?.text = formatElapsedTime(secs)
             }
-            mainHandler.postDelayed(this, 250L)
+            val nextTickMs = (1000L - (elapsedMs % 1000L)).coerceIn(250L, 1000L)
+            mainHandler.postDelayed(this, nextTickMs)
         }
     }
     private val storageWatchdog = object : Runnable {
         override fun run() {
             if (!isRecording) return
             val storageDir = getExternalFilesDir(Environment.DIRECTORY_MOVIES)
-            if (RecordingIntegrityGuard.isCriticallyLowSpace(storageDir)) {
-                Log.w("ScreenRecordService", "Low storage detected — finalizing MP4 safely")
-                stopRecordingAndMaybeKeepWidget("Stopped early to prevent corrupt video (low storage)")
-                return
+            val tempFileSnapshot = activeTempFile
+            val self = this
+            try {
+                watchdogExecutor.execute {
+                    val lowSpace = RecordingIntegrityGuard.isCriticallyLowSpace(storageDir)
+                    val approachingCap = RecordingIntegrityGuard.isFileApproachingMuxerLimit(tempFileSnapshot)
+                    mainHandler.post {
+                        if (!isRecording) return@post
+                        when {
+                            lowSpace -> {
+                                Log.w("ScreenRecordService", "Low storage detected — finalizing MP4 safely")
+                                stopRecordingAndMaybeKeepWidget("Stopped early to prevent corrupt video (low storage)")
+                            }
+                            approachingCap -> {
+                                Log.w("ScreenRecordService", "Approaching 3.6 GB MP4 cap — finalizing safely")
+                                stopRecordingAndMaybeKeepWidget("Saved clip cleanly before max MP4 size limit")
+                            }
+                            else -> mainHandler.postDelayed(self, 5_000L)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                if (isRecording) {
+                    mainHandler.postDelayed(self, 5_000L)
+                }
             }
-            if (RecordingIntegrityGuard.isFileApproachingMuxerLimit(activeTempFile)) {
-                Log.w("ScreenRecordService", "Approaching 3.6 GB MP4 cap — finalizing safely")
-                stopRecordingAndMaybeKeepWidget("Saved clip cleanly before max MP4 size limit")
-                return
-            }
-            mainHandler.postDelayed(this, 3_000L)
         }
+    }
+
+    private var sensorManager: SensorManager? = null
+    private var shakeRegistered = false
+    private var shakeHits = 0
+    private var lastShakeHitMs = 0L
+    private val shakeListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            if (!isRecording || !shakeToStopEnabled) return
+            val nowMs = SystemClock.elapsedRealtime()
+            // Ignore first 1.5s after start so tapping Stop/Play doesn't falsely trigger
+            if (nowMs - recordingStartElapsedMs < 1_500L) return
+            val gx = event.values[0] / SensorManager.GRAVITY_EARTH
+            val gy = event.values[1] / SensorManager.GRAVITY_EARTH
+            val gz = event.values[2] / SensorManager.GRAVITY_EARTH
+            val gForce = sqrt(gx * gx + gy * gy + gz * gz)
+            if (gForce > 2.75f) {
+                if (nowMs - lastShakeHitMs > 1_200L) {
+                    shakeHits = 0
+                }
+                if (nowMs - lastShakeHitMs > 280L) {
+                    lastShakeHitMs = nowMs
+                    shakeHits++
+                    if (shakeHits >= 2) {
+                        shakeHits = 0
+                        mainHandler.post {
+                            if (isRecording) {
+                                stopRecordingAndMaybeKeepWidget("Recording stopped by shake gesture")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
     }
 
     private val mediaProjectionCallback = object : MediaProjection.Callback() {
@@ -124,11 +189,14 @@ class ScreenRecordService : Service() {
     private var screenWidth = 1080
     private var screenHeight = 1920
     private var screenDensity = 1
-    private var bitrate = 8 * 1000 * 1000
+    private var bitrate = 12 * 1000 * 1000
+    private var audioBitrateBps = 192 * 1000
+    private var keyframeIntervalSec = 2
     private var frameRate = 60
     private var audioSourceMode = 1 // 0: Muted, 1: Mic, 2: Internal, 3: Both
     private var showWidget = true
     private var preferredMicDeviceId = -1
+    private var shakeToStopEnabled = false
 
     inner class LocalBinder : Binder() {
         fun getService(): ScreenRecordService = this@ScreenRecordService
@@ -149,6 +217,8 @@ class ScreenRecordService : Service() {
         const val ACTION_SET_MIC_MUTED = "ACTION_SET_MIC_MUTED"
         const val ACTION_SET_INTERNAL_MUTED = "ACTION_SET_INTERNAL_MUTED"
         const val ACTION_UPDATE_VOLUMES = "ACTION_UPDATE_VOLUMES"
+        const val ACTION_UPDATE_MIC_FILTERS = "ACTION_UPDATE_MIC_FILTERS"
+        const val ACTION_UPDATE_SHAKE_TO_STOP = "ACTION_UPDATE_SHAKE_TO_STOP"
 
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_RESULT_DATA = "resultData"
@@ -156,9 +226,12 @@ class ScreenRecordService : Service() {
         const val EXTRA_HEIGHT = "height"
         const val EXTRA_DENSITY = "density"
         const val EXTRA_BITRATE = "bitrate"
+        const val EXTRA_AUDIO_BITRATE_KBPS = "audioBitrateKbps"
+        const val EXTRA_KEYFRAME_INTERVAL_SEC = "keyframeIntervalSec"
         const val EXTRA_FRAMERATE = "framerate"
         const val EXTRA_AUDIO_MODE = "audioMode"
         const val EXTRA_SHOW_WIDGET = "showWidget"
+        const val EXTRA_SHAKE_TO_STOP = "shakeToStop"
         const val EXTRA_PREFERRED_MIC_ID = "preferredMicId"
         const val EXTRA_MIC_MUTED = "micMuted"
         const val EXTRA_INTERNAL_MUTED = "internalMuted"
@@ -168,6 +241,13 @@ class ScreenRecordService : Service() {
 
         private val _isRecordingFlow = MutableStateFlow(false)
         val isRecordingFlow: StateFlow<Boolean> = _isRecordingFlow.asStateFlow()
+
+        private val _isPreparingRecordingFlow = MutableStateFlow(false)
+        val isPreparingRecordingFlow: StateFlow<Boolean> = _isPreparingRecordingFlow.asStateFlow()
+
+        fun setPreparingRecording(preparing: Boolean) {
+            _isPreparingRecordingFlow.value = preparing
+        }
 
         private val _isPausedFlow = MutableStateFlow(false)
         val isPausedFlow: StateFlow<Boolean> = _isPausedFlow.asStateFlow()
@@ -187,6 +267,9 @@ class ScreenRecordService : Service() {
         private val _internalVolumeFlow = MutableStateFlow(1.0f)
         val internalVolumeFlow: StateFlow<Float> = _internalVolumeFlow.asStateFlow()
 
+        private val _micFiltersFlow = MutableStateFlow(MicFilterParams())
+        val micFiltersFlow: StateFlow<MicFilterParams> = _micFiltersFlow.asStateFlow()
+
         private val _liveMicDbFlow = MutableStateFlow(-60f to -60f)
         val liveMicDbFlow: StateFlow<Pair<Float, Float>> = _liveMicDbFlow.asStateFlow()
 
@@ -199,6 +282,13 @@ class ScreenRecordService : Service() {
         var isServiceRunning = false
             private set
 
+        @Volatile
+        private var activeInstance: ScreenRecordService? = null
+
+        @Volatile
+        var activeTempFilePath: String? = null
+            private set
+
         /**
          * Single source of truth for microphone mute across Mixer, Home preview,
          * LiveMicMonitor, GamingCaptureEngine, and the floating gaming HUD widget.
@@ -207,6 +297,10 @@ class ScreenRecordService : Service() {
          */
         fun setMicMuted(context: Context, muted: Boolean) {
             _isMicMutedFlow.value = muted
+            val instance = activeInstance
+            if (instance != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                instance.gamingEngine?.micMuted = muted
+            }
             if (isWidgetVisibleFlow.value || isServiceRunning) {
                 try {
                     val intent = Intent(context, ScreenRecordService::class.java).apply {
@@ -225,6 +319,10 @@ class ScreenRecordService : Service() {
          */
         fun setInternalMuted(context: Context, muted: Boolean) {
             _isInternalMutedFlow.value = muted
+            val instance = activeInstance
+            if (instance != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                instance.gamingEngine?.internalMuted = muted
+            }
             if (isServiceRunning) {
                 try {
                     val intent = Intent(context, ScreenRecordService::class.java).apply {
@@ -239,14 +337,62 @@ class ScreenRecordService : Service() {
         }
 
         /**
-         * Updates live mixing gains (0f..1f) immediately during recording.
+         * Updates ONLY the microphone mixing gain (0f..1f) immediately without touching internal audio.
+         */
+        fun setMicVolume(context: Context, micVol: Float) {
+            val safeMic = micVol.coerceIn(0f, 1f)
+            _micVolumeFlow.value = safeMic
+            val instance = activeInstance
+            if (instance != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                instance.gamingEngine?.micVolume = safeMic
+            } else if (isServiceRunning) {
+                try {
+                    val intent = Intent(context, ScreenRecordService::class.java).apply {
+                        action = ACTION_UPDATE_VOLUMES
+                        putExtra(EXTRA_MIC_VOLUME, safeMic)
+                    }
+                    context.startService(intent)
+                } catch (e: Exception) {
+                    Log.w("ScreenRecordService", "Could not dispatch mic volume update", e)
+                }
+            }
+        }
+
+        /**
+         * Updates ONLY the internal game audio mixing gain (0f..1f) immediately without touching mic.
+         */
+        fun setInternalVolume(context: Context, internalVol: Float) {
+            val safeInternal = internalVol.coerceIn(0f, 1f)
+            _internalVolumeFlow.value = safeInternal
+            val instance = activeInstance
+            if (instance != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                instance.gamingEngine?.internalVolume = safeInternal
+            } else if (isServiceRunning) {
+                try {
+                    val intent = Intent(context, ScreenRecordService::class.java).apply {
+                        action = ACTION_UPDATE_VOLUMES
+                        putExtra(EXTRA_INTERNAL_VOLUME, safeInternal)
+                    }
+                    context.startService(intent)
+                } catch (e: Exception) {
+                    Log.w("ScreenRecordService", "Could not dispatch internal volume update", e)
+                }
+            }
+        }
+
+        /**
+         * Updates both live mixing gains (0f..1f) immediately during recording (e.g., presets).
          */
         fun setMixVolumes(context: Context, micVol: Float, internalVol: Float) {
             val safeMic = micVol.coerceIn(0f, 1f)
             val safeInternal = internalVol.coerceIn(0f, 1f)
             _micVolumeFlow.value = safeMic
             _internalVolumeFlow.value = safeInternal
-            if (isServiceRunning) {
+            val instance = activeInstance
+            if (instance != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                instance.gamingEngine?.micVolume = safeMic
+                instance.gamingEngine?.internalVolume = safeInternal
+            } else if (isServiceRunning) {
                 try {
                     val intent = Intent(context, ScreenRecordService::class.java).apply {
                         action = ACTION_UPDATE_VOLUMES
@@ -259,11 +405,50 @@ class ScreenRecordService : Service() {
                 }
             }
         }
+
+        /**
+         * Updates live microphone DSP filter parameters immediately before and during recording.
+         */
+        fun setMicFilters(context: Context, params: MicFilterParams) {
+            _micFiltersFlow.value = params
+            val instance = activeInstance
+            if (instance != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                instance.gamingEngine?.micFilters = params
+            } else if (isServiceRunning) {
+                try {
+                    val intent = Intent(context, ScreenRecordService::class.java).apply {
+                        action = ACTION_UPDATE_MIC_FILTERS
+                    }
+                    context.startService(intent)
+                } catch (e: Exception) {
+                    Log.w("ScreenRecordService", "Could not dispatch mic filter update", e)
+                }
+            }
+        }
+
+        /**
+         * Updates Shake-to-Stop gesture preference live, including during active recordings.
+         */
+        fun setShakeToStop(context: Context, enabled: Boolean) {
+            if (isServiceRunning) {
+                try {
+                    val intent = Intent(context, ScreenRecordService::class.java).apply {
+                        action = ACTION_UPDATE_SHAKE_TO_STOP
+                        putExtra(EXTRA_SHAKE_TO_STOP, enabled)
+                    }
+                    context.startService(intent)
+                } catch (e: Exception) {
+                    Log.w("ScreenRecordService", "Could not dispatch shake-to-stop update", e)
+                }
+            }
+        }
     }
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         isMicMuted = _isMicMutedFlow.value
         createNotificationChannel()
         RecordingIntegrityGuard.cleanupOrphanTempFiles(
@@ -300,13 +485,32 @@ class ScreenRecordService : Service() {
                 }
             }
             ACTION_UPDATE_VOLUMES -> {
-                val micVol = intent.getFloatExtra(EXTRA_MIC_VOLUME, _micVolumeFlow.value).coerceIn(0f, 1f)
-                val internalVol = intent.getFloatExtra(EXTRA_INTERNAL_VOLUME, _internalVolumeFlow.value).coerceIn(0f, 1f)
-                _micVolumeFlow.value = micVol
-                _internalVolumeFlow.value = internalVol
+                if (intent.hasExtra(EXTRA_MIC_VOLUME)) {
+                    val micVol = intent.getFloatExtra(EXTRA_MIC_VOLUME, _micVolumeFlow.value).coerceIn(0f, 1f)
+                    _micVolumeFlow.value = micVol
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        gamingEngine?.micVolume = micVol
+                    }
+                }
+                if (intent.hasExtra(EXTRA_INTERNAL_VOLUME)) {
+                    val internalVol = intent.getFloatExtra(EXTRA_INTERNAL_VOLUME, _internalVolumeFlow.value).coerceIn(0f, 1f)
+                    _internalVolumeFlow.value = internalVol
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        gamingEngine?.internalVolume = internalVol
+                    }
+                }
+            }
+            ACTION_UPDATE_MIC_FILTERS -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    gamingEngine?.micVolume = micVol
-                    gamingEngine?.internalVolume = internalVol
+                    gamingEngine?.micFilters = _micFiltersFlow.value
+                }
+            }
+            ACTION_UPDATE_SHAKE_TO_STOP -> {
+                shakeToStopEnabled = intent.getBooleanExtra(EXTRA_SHAKE_TO_STOP, false)
+                if (shakeToStopEnabled && isRecording) {
+                    registerShakeListenerIfEnabled()
+                } else {
+                    unregisterShakeListener()
                 }
             }
             ACTION_START -> {
@@ -317,9 +521,12 @@ class ScreenRecordService : Service() {
                 screenHeight = intent.getIntExtra(EXTRA_HEIGHT, 1080)
                 screenDensity = intent.getIntExtra(EXTRA_DENSITY, 1)
                 bitrate = intent.getIntExtra(EXTRA_BITRATE, 12 * 1000 * 1000)
+                audioBitrateBps = intent.getIntExtra(EXTRA_AUDIO_BITRATE_KBPS, 192).coerceIn(96, 256) * 1000
+                keyframeIntervalSec = intent.getIntExtra(EXTRA_KEYFRAME_INTERVAL_SEC, 2).coerceIn(1, 4)
                 frameRate = intent.getIntExtra(EXTRA_FRAMERATE, 60)
                 audioSourceMode = intent.getIntExtra(EXTRA_AUDIO_MODE, 3)
                 showWidget = intent.getBooleanExtra(EXTRA_SHOW_WIDGET, true)
+                shakeToStopEnabled = intent.getBooleanExtra(EXTRA_SHAKE_TO_STOP, false)
                 preferredMicDeviceId = intent.getIntExtra(EXTRA_PREFERRED_MIC_ID, -1)
                 if (intent.hasExtra(EXTRA_MIC_VOLUME)) {
                     _micVolumeFlow.value = intent.getFloatExtra(EXTRA_MIC_VOLUME, 0.4f).coerceIn(0f, 1f)
@@ -330,7 +537,33 @@ class ScreenRecordService : Service() {
 
                 if (resultCode != Activity.RESULT_CANCELED && resultData != null) {
                     isStoppingRecording = false
-                    startForeground(NOTIFICATION_ID, createNotification("Recording screen..."))
+                    val wantsMicForFg = audioSourceMode == 1 || audioSourceMode == 3
+                    val hasMicPerm = ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                        if (wantsMicForFg && hasMicPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        }
+                        type
+                    } else {
+                        0
+                    }
+                    try {
+                        ServiceCompat.startForeground(
+                            this,
+                            NOTIFICATION_ID,
+                            createNotification("Recording screen..."),
+                            fgType
+                        )
+                    } catch (e: Exception) {
+                        Log.e("ScreenRecordService", "startForeground failed", e)
+                        showToast("Could not start recording service")
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
                     isServiceRunning = true
                     val started = startRecording(resultCode, resultData)
                     if (started) {
@@ -359,7 +592,7 @@ class ScreenRecordService : Service() {
             }
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun canShowOverlay(): Boolean {
@@ -441,10 +674,17 @@ class ScreenRecordService : Service() {
             projection.registerCallback(mediaProjectionCallback, mainHandler)
 
             val dateFormat = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault())
-            val finalFile = File(storageDir, "Screenflow_${dateFormat.format(Date())}.mp4")
+            val baseName = "Screenflow_${dateFormat.format(Date())}"
+            var finalFile = File(storageDir, "$baseName.mp4")
+            var suffix = 1
+            while (finalFile.exists() && suffix < 100) {
+                finalFile = File(storageDir, "${baseName}_$suffix.mp4")
+                suffix++
+            }
             val tempFile = File(storageDir, "${finalFile.name}${RecordingIntegrityGuard.TEMP_SUFFIX}")
             activeFinalFile = finalFile
             activeTempFile = tempFile
+            activeTempFilePath = tempFile.absolutePath
             recordingFile = finalFile
             recordingStartElapsedMs = SystemClock.elapsedRealtime()
 
@@ -460,12 +700,15 @@ class ScreenRecordService : Service() {
                     densityDpi = screenDensity,
                     videoBitrate = bitrate,
                     frameRate = frameRate,
+                    audioBitrateBps = audioBitrateBps,
+                    keyframeIntervalSec = keyframeIntervalSec,
                     audioSourceMode = audioSourceMode,
                     preferredMicDeviceId = preferredMicDeviceId,
                     initialMicMuted = _isMicMutedFlow.value,
                     initialInternalMuted = _isInternalMutedFlow.value,
                     initialMicVolume = _micVolumeFlow.value,
                     initialInternalVolume = _internalVolumeFlow.value,
+                    initialMicFilters = _micFiltersFlow.value,
                     onMicMeter = { rmsDb, peakDb -> _liveMicDbFlow.value = rmsDb to peakDb },
                     onInternalMeter = { rmsDb, peakDb -> _liveInternalDbFlow.value = rmsDb to peakDb },
                     onWriteError = { msg ->
@@ -491,9 +734,11 @@ class ScreenRecordService : Service() {
                     accumulatedRecordingMs = 0L
                     activeSegmentStartMs = SystemClock.elapsedRealtime()
                     _elapsedSecondsFlow.value = 0L
+                    _isPreparingRecordingFlow.value = false
                     _isRecordingFlow.value = true
                     _isPausedFlow.value = false
                     acquireRecordingWakeLock()
+                    registerShakeListenerIfEnabled()
                     mainHandler.removeCallbacks(timerTicker)
                     mainHandler.postDelayed(timerTicker, 250L)
                     mainHandler.removeCallbacks(storageWatchdog)
@@ -529,7 +774,7 @@ class ScreenRecordService : Service() {
                     setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                     setAudioSamplingRate(48000)
                     setAudioChannels(2)
-                    setAudioEncodingBitRate(128000)
+                    setAudioEncodingBitRate(audioBitrateBps)
                 }
                 setVideoEncodingBitRate(bitrate)
                 setVideoFrameRate(frameRate)
@@ -578,9 +823,11 @@ class ScreenRecordService : Service() {
             _elapsedSecondsFlow.value = 0L
             isRecording = true
             isPaused = false
+            _isPreparingRecordingFlow.value = false
             _isRecordingFlow.value = true
             _isPausedFlow.value = false
             acquireRecordingWakeLock()
+            registerShakeListenerIfEnabled()
             mainHandler.removeCallbacks(timerTicker)
             mainHandler.postDelayed(timerTicker, 250L)
             mainHandler.removeCallbacks(storageWatchdog)
@@ -744,8 +991,10 @@ class ScreenRecordService : Service() {
         } catch (e: Exception) {
             Log.e("ScreenRecordService", "Error stopping recording", e)
         } finally {
+            unregisterShakeListener()
             releaseRecordingWakeLock()
             activeTempFile = null
+            activeTempFilePath = null
             activeFinalFile = null
             recordingStartElapsedMs = 0L
             accumulatedRecordingMs = 0L
@@ -753,6 +1002,7 @@ class ScreenRecordService : Service() {
             isRecording = false
             isPaused = false
             _elapsedSecondsFlow.value = 0L
+            _isPreparingRecordingFlow.value = false
             _isRecordingFlow.value = false
             _isPausedFlow.value = false
             _liveMicDbFlow.value = -60f to -60f
@@ -762,7 +1012,6 @@ class ScreenRecordService : Service() {
         }
     }
 
-    @SuppressLint("WakelockTimeout")
     private fun acquireRecordingWakeLock() {
         try {
             if (recordingWakeLock == null) {
@@ -775,7 +1024,7 @@ class ScreenRecordService : Service() {
                 }
             }
             if (recordingWakeLock?.isHeld == false) {
-                recordingWakeLock?.acquire()
+                recordingWakeLock?.acquire(6 * 60 * 60 * 1000L)
             }
         } catch (e: Exception) {
             Log.w("ScreenRecordService", "Could not acquire recording wake lock", e)
@@ -790,6 +1039,32 @@ class ScreenRecordService : Service() {
         } catch (e: Exception) {
             Log.w("ScreenRecordService", "Could not release recording wake lock", e)
         }
+    }
+
+    private fun registerShakeListenerIfEnabled() {
+        if (!shakeToStopEnabled || shakeRegistered) return
+        try {
+            val accel = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+            shakeHits = 0
+            lastShakeHitMs = 0L
+            shakeRegistered = sensorManager?.registerListener(
+                shakeListener,
+                accel,
+                SensorManager.SENSOR_DELAY_UI
+            ) == true
+        } catch (e: Exception) {
+            Log.w("ScreenRecordService", "Could not register shake sensor", e)
+        }
+    }
+
+    private fun unregisterShakeListener() {
+        if (!shakeRegistered) return
+        try {
+            sensorManager?.unregisterListener(shakeListener)
+        } catch (_: Exception) {
+        }
+        shakeRegistered = false
+        shakeHits = 0
     }
 
     private fun showToast(message: String) {
@@ -908,11 +1183,15 @@ class ScreenRecordService : Service() {
                 layoutParams = spacerMargin(4)
                 setOnClickListener {
                     if (!isRecording) {
-                        val launchIntent = Intent(this@ScreenRecordService, MainActivity::class.java).apply {
-                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                            putExtra(EXTRA_AUTO_START_RECORDING, true)
+                        try {
+                            val launchIntent = Intent(this@ScreenRecordService, MainActivity::class.java).apply {
+                                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                putExtra(EXTRA_AUTO_START_RECORDING, true)
+                            }
+                            startActivity(launchIntent)
+                        } catch (e: Exception) {
+                            Log.w("ScreenRecordService", "Could not launch app from floating widget", e)
                         }
-                        startActivity(launchIntent)
                     }
                 }
             }
@@ -984,9 +1263,16 @@ class ScreenRecordService : Service() {
                         val dy = event.rawY - initialTouchY
                         if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
                             isDragging = true
-                            params.x = initialX + dx.toInt()
-                            params.y = initialY + dy.toInt()
-                            windowManager?.updateViewLayout(container, params)
+                            val dm = resources.displayMetrics
+                            val maxX = (dm.widthPixels - container.width).coerceAtLeast(0)
+                            val maxY = (dm.heightPixels - container.height).coerceAtLeast(0)
+                            params.x = (initialX + dx.toInt()).coerceIn(0, maxX)
+                            params.y = (initialY + dy.toInt()).coerceIn(0, maxY)
+                            try {
+                                windowManager?.updateViewLayout(container, params)
+                            } catch (e: Exception) {
+                                Log.w("ScreenRecordService", "Skipped widget layout update mid-drag", e)
+                            }
                         }
                         isDragging
                     }
@@ -1142,9 +1428,14 @@ class ScreenRecordService : Service() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(timerTicker)
         mainHandler.removeCallbacks(storageWatchdog)
+        unregisterShakeListener()
         releaseRecordingResources()
         releaseRecordingWakeLock()
         removeFloatingWidget()
+        watchdogExecutor.shutdownNow()
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         isServiceRunning = false
         super.onDestroy()
     }

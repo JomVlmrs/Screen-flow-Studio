@@ -9,8 +9,6 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
-import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.util.Log
 import com.example.data.MicrophoneDetector
@@ -79,6 +77,9 @@ class LiveMicMonitor(private val context: Context) {
     @Volatile
     var monitorAudioOutput: Boolean = false
 
+    @Volatile
+    var filterParams: MicFilterParams = MicFilterParams()
+
     private var captureJob: Job? = null
     private var activeDeviceId: Int = -1
     @Volatile
@@ -113,8 +114,6 @@ class LiveMicMonitor(private val context: Context) {
             val bufferSizeBytes = max(minBuffer * 4, 4096 * 2)
             var audioRecord: AudioRecord? = null
             var audioTrack: AudioTrack? = null
-            var echoCanceler: AcousticEchoCanceler? = null
-            var noiseSuppressor: NoiseSuppressor? = null
 
             val isBluetoothOutputActive = audioManager
                 ?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
@@ -181,12 +180,22 @@ class LiveMicMonitor(private val context: Context) {
 
             try {
                 audioRecord = AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
                     sampleRate,
                     channelConfig,
                     audioFormat,
                     bufferSizeBytes
                 )
+                if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+                    audioRecord.release()
+                    audioRecord = AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
+                        sampleRate,
+                        channelConfig,
+                        audioFormat,
+                        bufferSizeBytes
+                    )
+                }
 
                 if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
                     _meterState.value = AudioMeterState(status = MonitorStatus.ERROR)
@@ -194,28 +203,27 @@ class LiveMicMonitor(private val context: Context) {
                 }
                 activeAudioRecord = audioRecord
 
-                if (preferredDeviceId > 0 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && audioManager != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && audioManager != null) {
                     try {
-                        val chosenMic =
+                        val chosenMic = if (preferredDeviceId > 0) {
                             MicrophoneDetector.findDeviceById(audioManager, preferredDeviceId)
-                        // Avoid switching wireless headphones into noisy 8/16 kHz HFP SCO mode just for mixer preview
-                        if (chosenMic != null &&
-                            chosenMic.type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                        } else {
+                            null
+                        }
+                        // Never switch wireless headphones into 2.4 GHz HFP/BLE mic mode during mixer preview
+                        val previewMic = if (chosenMic != null &&
+                            chosenMic.type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO &&
+                            chosenMic.type != AudioDeviceInfo.TYPE_BLE_HEADSET
                         ) {
-                            audioRecord.setPreferredDevice(chosenMic)
+                            chosenMic
+                        } else {
+                            MicrophoneDetector.findPreferredNonWirelessDevice(audioManager)
+                        }
+                        if (previewMic != null) {
+                            audioRecord.setPreferredDevice(previewMic)
                         }
                     } catch (e: Exception) {
                         Log.w("LiveMicMonitor", "Could not route preferred mic for meter", e)
-                    }
-                }
-
-                if (NoiseSuppressor.isAvailable()) {
-                    try {
-                        noiseSuppressor = NoiseSuppressor.create(audioRecord.audioSessionId)?.apply {
-                            enabled = true
-                        }
-                    } catch (e: Exception) {
-                        Log.w("LiveMicMonitor", "NoiseSuppressor unavailable", e)
                     }
                 }
 
@@ -229,8 +237,7 @@ class LiveMicMonitor(private val context: Context) {
 
                 val samples = ShortArray(1024)
                 val outSamples = ShortArray(1024)
-                var hpfX1 = 0f
-                var hpfY1 = 0f
+                val dsp = MicDspProcessor(sampleRate)
                 var smoothRmsDb = METER_FLOOR_DB
                 var smoothPeakDb = METER_FLOOR_DB
                 var peakHoldDb = METER_FLOOR_DB
@@ -246,13 +253,11 @@ class LiveMicMonitor(private val context: Context) {
                     }
                     if (read == 0) continue
 
-                    // 75 Hz high-pass filter removes DC offset & 50/60 Hz ground buzz
+                    // Smooth, click-free DSP (DC block/80Hz HPF, optional gate/EQ/comp/limiter)
+                    val activeFilters = filterParams
                     for (i in 0 until read) {
-                        val x = samples[i].toFloat()
-                        val y = 0.990f * (hpfY1 + x - hpfX1)
-                        hpfX1 = x
-                        hpfY1 = y
-                        samples[i] = y.toInt()
+                        val processed = dsp.processSample(samples[i].toFloat(), activeFilters)
+                        samples[i] = processed.toInt()
                             .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                             .toShort()
                     }
@@ -262,21 +267,12 @@ class LiveMicMonitor(private val context: Context) {
                     lastUpdateMs = now
 
                     val mutedNow = isMuted
-                    val gain = gainMultiplier.coerceIn(0f, 1f)
-                    val shouldOutputAudio = monitorAudioOutput && !mutedNow && gain > 0.001f
+                    val gain = volumeSliderToGain(gainMultiplier)
+                    val shouldOutputAudio = monitorAudioOutput && !mutedNow && gain > 0.0005f
 
-                    // Dynamically create/release AudioTrack & AcousticEchoCanceler as user toggles "Hear My Voice"
+                    // Dynamically create/release AudioTrack as user toggles "Hear My Voice"
                     if (shouldOutputAudio && audioTrack == null) {
                         audioTrack = createMonitorTrack()
-                        if (echoCanceler == null && AcousticEchoCanceler.isAvailable()) {
-                            try {
-                                echoCanceler = AcousticEchoCanceler.create(audioRecord.audioSessionId)?.apply {
-                                    enabled = true
-                                }
-                            } catch (e: Exception) {
-                                Log.w("LiveMicMonitor", "AcousticEchoCanceler unavailable", e)
-                            }
-                        }
                     } else if (!shouldOutputAudio && audioTrack != null) {
                         releaseTrack()
                     }
@@ -288,15 +284,18 @@ class LiveMicMonitor(private val context: Context) {
                                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                             outSamples[i] = scaled.toShort()
                         }
-                        try {
-                            audioTrack?.write(outSamples, 0, read, AudioTrack.WRITE_BLOCKING)
-                        } catch (_: Exception) {
+                        val track = audioTrack
+                        if (track != null && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                            try {
+                                track.write(outSamples, 0, read, AudioTrack.WRITE_BLOCKING)
+                            } catch (_: Exception) {
+                            }
                         }
                     }
 
                     val rawRmsDb: Float
                     val rawPeakDb: Float
-                    if (mutedNow || gain <= 0.001f) {
+                    if (mutedNow || gain <= 0.0005f) {
                         rawRmsDb = METER_FLOOR_DB
                         rawPeakDb = METER_FLOOR_DB
                     } else {
@@ -372,16 +371,6 @@ class LiveMicMonitor(private val context: Context) {
             } finally {
                 releaseTrack()
                 try {
-                    echoCanceler?.release()
-                } catch (_: Exception) {
-                }
-                echoCanceler = null
-                try {
-                    noiseSuppressor?.release()
-                } catch (_: Exception) {
-                }
-                noiseSuppressor = null
-                try {
                     if (audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                         audioRecord.stop()
                     }
@@ -391,8 +380,12 @@ class LiveMicMonitor(private val context: Context) {
                     audioRecord?.release()
                 } catch (_: Exception) {
                 }
-                activeAudioRecord = null
-                activeAudioTrack = null
+                if (activeAudioRecord === audioRecord) {
+                    activeAudioRecord = null
+                }
+                if (activeAudioTrack === audioTrack) {
+                    activeAudioTrack = null
+                }
                 if (captureJob?.isActive != true) {
                     _meterState.value = _meterState.value.let { current ->
                         if (current.status == MonitorStatus.ACTIVE) {

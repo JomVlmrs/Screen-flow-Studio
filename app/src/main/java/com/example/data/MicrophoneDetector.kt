@@ -46,11 +46,11 @@ object MicrophoneDetector {
             }
         }
 
-        // Order: HD external mics (USB, Wired, BLE HD) -> Built-in Mic -> Classic BT SCO
+        // Order: Wired/USB HD external mics -> Built-in Mic -> Wireless Bluetooth mics (last to keep Wi-Fi & A2DP clean)
         return bestByKey.values
             .map { it.second }
             .sortedWith(
-                compareBy<DetectedMicrophone> { it.isLowBandwidthSco }
+                compareBy<DetectedMicrophone> { it.category == MicCategory.WIRELESS }
                     .thenBy { !it.isExternal }
                     .thenBy { it.category.ordinal }
                     .thenBy { it.productName.lowercase() }
@@ -61,6 +61,26 @@ object MicrophoneDetector {
         if (deviceId <= 0) return null
         return audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
             .firstOrNull { it.id == deviceId && it.type != AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+    }
+
+    /**
+     * Finds the best non-wireless microphone (USB -> Wired -> Built-in) so Auto mode
+     * keeps wireless Bluetooth headphones in pure A2DP stereo and avoids 2.4 GHz Wi-Fi/BT coex.
+     */
+    fun findPreferredNonWirelessDevice(audioManager: AudioManager): AudioDeviceInfo? {
+        val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
+        val order = intArrayOf(
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_USB_DEVICE,
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_BUILTIN_MIC
+        )
+        for (targetType in order) {
+            val match = inputs.firstOrNull { it.type == targetType }
+            if (match != null) return match
+        }
+        return null
     }
 
     /**
@@ -152,7 +172,7 @@ object MicrophoneDetector {
                     canonicalKey = key,
                     deviceId = device.id,
                     category = MicCategory.WIRELESS,
-                    typeLabel = "Bluetooth Mic (Call Mode · may lower BT game audio)",
+                    typeLabel = "BT Call Mode · lowers BT audio & shares 2.4 GHz Wi-Fi",
                     productName = cleanName.ifEmpty { "Bluetooth Headset" },
                     isExternal = true,
                     isLowBandwidthSco = true

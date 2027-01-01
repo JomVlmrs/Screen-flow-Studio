@@ -1,6 +1,7 @@
 package com.example.ui.recordings
 
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -263,8 +264,13 @@ fun RecordingsScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                val metaParts = buildList {
+                                    add(dateFormatter.format(Date(item.timestamp)))
+                                    if (item.durationMs > 0L) add(formatDuration(item.durationMs))
+                                    add(formatFileSize(item.sizeBytes))
+                                }
                                 Text(
-                                    text = "${dateFormatter.format(Date(item.timestamp))} · ${formatFileSize(item.sizeBytes)}",
+                                    text = metaParts.joinToString(" · "),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
@@ -298,7 +304,11 @@ fun RecordingsScreen(
                                         type = "video/mp4"
                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     }
-                                    context.startActivity(Intent.createChooser(shareIntent, "Share Recording"))
+                                    try {
+                                        context.startActivity(Intent.createChooser(shareIntent, "Share Recording"))
+                                    } catch (_: Exception) {
+                                        Toast.makeText(context, "No app available to share video", Toast.LENGTH_SHORT).show()
+                                    }
                                 },
                                 modifier = Modifier.testTag("share_recording_button")
                             ) {
@@ -333,5 +343,17 @@ private fun formatFileSize(bytes: Long): String {
         mb >= 1.0 -> String.format(Locale.US, "%.1f MB", mb)
         kb >= 1.0 -> String.format(Locale.US, "%.0f KB", kb)
         else -> "$bytes B"
+    }
+}
+
+private fun formatDuration(durationMs: Long): String {
+    val totalSecs = (durationMs / 1000L).coerceAtLeast(0L)
+    val hrs = totalSecs / 3600L
+    val mins = (totalSecs % 3600L) / 60L
+    val secs = totalSecs % 60L
+    return if (hrs > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+    } else {
+        String.format(Locale.US, "%02d:%02d", mins, secs)
     }
 }
