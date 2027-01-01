@@ -18,6 +18,8 @@ data class RecorderSettings(
     val audioPreset: AudioPreset = AudioPreset.YOUTUBER,
     val selectedMicKey: String = "",
     val selectedMicDeviceId: Int = -1,
+    val saveDirectoryUri: String = "",
+    val saveDirectoryLabel: String = "",
 
     // Professional Microphone Filters
     val noiseSuppressionEnabled: Boolean = true,

@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import android.net.Uri
 import android.os.Environment
 import androidx.core.content.FileProvider
 import com.example.service.RecordingIntegrityGuard
@@ -10,20 +11,22 @@ import java.io.File
 
 class RecordingsRepository(private val context: Context) {
 
-    suspend fun getRecordings(): List<RecordingItem> = withContext(Dispatchers.IO) {
+    suspend fun getRecordings(customTreeUriString: String = ""): List<RecordingItem> = withContext(Dispatchers.IO) {
         val list = mutableListOf<RecordingItem>()
         val storageDir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
         if (storageDir != null && storageDir.exists()) {
-            // Never delete active staging .mp4.tmp files while a recording is in progress!
+            // Never delete active staging .mp4.tmp files while a recording or export is in progress!
             val activeTempPath = com.example.service.ScreenRecordService.activeTempFilePath
-            if (!com.example.service.ScreenRecordService.isRecordingFlow.value) {
+            if (!com.example.service.ScreenRecordService.isRecordingFlow.value &&
+                !com.example.service.ScreenRecordService.isSavingFlow.value
+            ) {
                 RecordingIntegrityGuard.cleanupOrphanTempFiles(storageDir, excludePath = activeTempPath)
             }
 
             val files = storageDir.listFiles { file ->
                 file.isFile && file.extension.lowercase() == "mp4"
             }
-            files?.sortedByDescending { it.lastModified() }?.forEach { file ->
+            files?.forEach { file ->
                 val validation = RecordingIntegrityGuard.validateMp4(file)
                 if (!validation.isValid) {
                     return@forEach
@@ -50,15 +53,29 @@ class RecordingsRepository(private val context: Context) {
                 )
             }
         }
-        list
+
+        if (customTreeUriString.isNotBlank()) {
+            val treeUri = runCatching { Uri.parse(customTreeUriString) }.getOrNull()
+            if (treeUri != null) {
+                val customItems = SaveDirectoryHelper.listMp4Documents(context, treeUri)
+                list.addAll(customItems)
+            }
+        }
+
+        list.distinctBy { it.path }.sortedByDescending { it.timestamp }
     }
 
     suspend fun deleteRecording(path: String): Boolean = withContext(Dispatchers.IO) {
-        val file = File(path)
-        if (file.exists()) {
-            file.delete()
+        val safResult = SaveDirectoryHelper.deleteDocumentIfSaf(context, path)
+        if (safResult != null) {
+            safResult
         } else {
-            false
+            val file = File(path)
+            if (file.exists()) {
+                file.delete()
+            } else {
+                false
+            }
         }
     }
 }

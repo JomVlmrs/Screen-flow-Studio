@@ -71,6 +71,7 @@ import com.example.audio.MicFilterParams
 import com.example.data.AudioSourceMode
 import com.example.data.CaptureOrientation
 import com.example.data.RecorderSettings
+import com.example.data.SaveDirectoryHelper
 import com.example.service.ScreenRecordService
 import com.example.ui.filters.MicFiltersScreen
 import com.example.ui.home.HomeScreen
@@ -188,6 +189,7 @@ class MainActivity : ComponentActivity() {
             putExtra(ScreenRecordService.EXTRA_SHOW_WIDGET, latestSettings.showFloatingWidget)
             putExtra(ScreenRecordService.EXTRA_SHAKE_TO_STOP, latestSettings.shakeToStop)
             putExtra(ScreenRecordService.EXTRA_PREFERRED_MIC_ID, latestSettings.selectedMicDeviceId)
+            putExtra(ScreenRecordService.EXTRA_SAVE_DIRECTORY_URI, latestSettings.saveDirectoryUri)
             putExtra(ScreenRecordService.EXTRA_MIC_VOLUME, latestSettings.micVolume.coerceIn(0f, 1f))
             putExtra(ScreenRecordService.EXTRA_INTERNAL_VOLUME, latestSettings.internalAudioVolume.coerceIn(0f, 1f))
             putExtra(
@@ -251,6 +253,15 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(settings.internalAudioVolume) {
             ScreenRecordService.setInternalVolume(context, settings.internalAudioVolume)
         }
+        LaunchedEffect(settings.saveDirectoryUri) {
+            ScreenRecordService.setSaveDirectoryUri(context, settings.saveDirectoryUri)
+        }
+        val lastSavedTimestamp by ScreenRecordService.lastSavedTimestampFlow.collectAsState()
+        LaunchedEffect(lastSavedTimestamp) {
+            if (lastSavedTimestamp > 0L) {
+                viewModel.loadRecordings()
+            }
+        }
 
         val navController = rememberNavController()
         val navBackStackEntry by navController.currentBackStackEntryAsState()
@@ -303,6 +314,58 @@ class MainActivity : ComponentActivity() {
                 widgetDismissedByUser = false
                 sendFloatingWidgetAction(true)
             }
+        }
+
+        val folderPickerLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.OpenDocumentTree()
+        ) { treeUri ->
+            if (treeUri != null) {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                try {
+                    context.contentResolver.takePersistableUriPermission(treeUri, flags)
+                } catch (_: Exception) {
+                    Toast.makeText(
+                        context,
+                        "Could not keep access to that folder. Please choose another.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@rememberLauncherForActivityResult
+                }
+                val newUriStr = treeUri.toString()
+                val oldUriStr = viewModel.settings.value.saveDirectoryUri
+                if (oldUriStr.isNotBlank() && oldUriStr != newUriStr) {
+                    SaveDirectoryHelper.releasePersistedPermissionSafely(context, oldUriStr)
+                }
+                val label = SaveDirectoryHelper.formatDisplayLabel(treeUri)
+                viewModel.updateSaveDirectory(newUriStr, label)
+                ScreenRecordService.setSaveDirectoryUri(context, newUriStr)
+                Toast.makeText(context, "Saving new videos to $label", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        val launchFolderPicker: () -> Unit = {
+            val initialUri = viewModel.settings.value.saveDirectoryUri
+                .takeIf { it.isNotBlank() }
+                ?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            try {
+                folderPickerLauncher.launch(initialUri)
+            } catch (_: Exception) {
+                Toast.makeText(
+                    context,
+                    "No folder picker available on this device",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        val resetSaveDirectory: () -> Unit = {
+            val oldUriStr = viewModel.settings.value.saveDirectoryUri
+            if (oldUriStr.isNotBlank()) {
+                SaveDirectoryHelper.releasePersistedPermissionSafely(context, oldUriStr)
+            }
+            viewModel.updateSaveDirectory("", "")
+            ScreenRecordService.setSaveDirectoryUri(context, "")
+            Toast.makeText(context, "Reset to default App Movies folder", Toast.LENGTH_SHORT).show()
         }
 
         val mediaProjectionLauncher = rememberLauncherForActivityResult(
@@ -555,7 +618,9 @@ class MainActivity : ComponentActivity() {
                     composable("recordings") {
                         RecordingsScreen(
                             recordings = recordings,
+                            saveDirectoryLabel = settings.saveDirectoryLabel,
                             contentPadding = innerPadding,
+                            onSelectSaveDirectory = launchFolderPicker,
                             onDeleteRecording = { path -> viewModel.deleteRecording(path) },
                             onBackClick = { navigateTopLevel("home") },
                             onStartRecording = { navigateTopLevel("home") },
@@ -578,6 +643,8 @@ class MainActivity : ComponentActivity() {
                         SettingsScreen(
                             settings = settings,
                             onUpdateSettings = handleSettingsUpdate,
+                            onSelectSaveDirectory = launchFolderPicker,
+                            onResetSaveDirectory = resetSaveDirectory,
                             onOptimizeDevice = { metrics ->
                                 viewModel.optimizeForDevice(metrics)
                             },

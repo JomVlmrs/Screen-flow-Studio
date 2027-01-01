@@ -38,8 +38,9 @@ class RecorderViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun loadRecordings() {
+        val treeUri = _settings.value.saveDirectoryUri
         viewModelScope.launch {
-            _recordings.value = repository.getRecordings()
+            _recordings.value = repository.getRecordings(treeUri)
         }
     }
 
@@ -48,6 +49,16 @@ class RecorderViewModel(application: Application) : AndroidViewModel(application
             repository.deleteRecording(path)
             loadRecordings()
         }
+    }
+
+    fun updateSaveDirectory(uri: String, label: String) {
+        updateSettings { current ->
+            current.copy(
+                saveDirectoryUri = uri,
+                saveDirectoryLabel = label
+            )
+        }
+        loadRecordings()
     }
 
     fun updateSettings(update: (RecorderSettings) -> RecorderSettings) {
@@ -140,6 +151,8 @@ class RecorderViewModel(application: Application) : AndroidViewModel(application
             audioPreset = preset,
             selectedMicKey = prefs.getString(KEY_MIC_KEY, defaults.selectedMicKey).orEmpty(),
             selectedMicDeviceId = prefs.getInt(KEY_MIC_DEVICE_ID, defaults.selectedMicDeviceId),
+            saveDirectoryUri = prefs.getString(KEY_SAVE_DIR_URI, defaults.saveDirectoryUri).orEmpty(),
+            saveDirectoryLabel = prefs.getString(KEY_SAVE_DIR_LABEL, defaults.saveDirectoryLabel).orEmpty(),
             noiseSuppressionEnabled = prefs.getBoolean(KEY_NS_ENABLED, defaults.noiseSuppressionEnabled),
             noiseSuppressionMethod = prefs.getString(KEY_NS_METHOD, defaults.noiseSuppressionMethod) ?: defaults.noiseSuppressionMethod,
             noiseGateEnabled = prefs.getBoolean(KEY_GATE_ENABLED, defaults.noiseGateEnabled),
@@ -175,6 +188,8 @@ class RecorderViewModel(application: Application) : AndroidViewModel(application
             .putString(KEY_AUDIO_PRESET, s.audioPreset.name)
             .putString(KEY_MIC_KEY, s.selectedMicKey)
             .putInt(KEY_MIC_DEVICE_ID, s.selectedMicDeviceId)
+            .putString(KEY_SAVE_DIR_URI, s.saveDirectoryUri)
+            .putString(KEY_SAVE_DIR_LABEL, s.saveDirectoryLabel)
             .putBoolean(KEY_NS_ENABLED, s.noiseSuppressionEnabled)
             .putString(KEY_NS_METHOD, s.noiseSuppressionMethod)
             .putBoolean(KEY_GATE_ENABLED, s.noiseGateEnabled)
@@ -210,6 +225,8 @@ class RecorderViewModel(application: Application) : AndroidViewModel(application
         private const val KEY_AUDIO_PRESET = "audio_preset"
         private const val KEY_MIC_KEY = "mic_key"
         private const val KEY_MIC_DEVICE_ID = "mic_device_id"
+        private const val KEY_SAVE_DIR_URI = "save_dir_uri"
+        private const val KEY_SAVE_DIR_LABEL = "save_dir_label"
         private const val KEY_NS_ENABLED = "ns_enabled"
         private const val KEY_NS_METHOD = "ns_method"
         private const val KEY_GATE_ENABLED = "gate_enabled"

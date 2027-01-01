@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -30,9 +31,11 @@ import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DataUsage
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SportsEsports
@@ -72,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.CaptureOrientation
 import com.example.data.GameProfile
 import com.example.data.RecorderSettings
+import com.example.data.SaveDirectoryHelper
 import com.example.ui.components.IconBadge
 import com.example.ui.components.SpecPill
 import com.example.ui.components.StudioCard
@@ -83,6 +87,8 @@ import java.util.Locale
 fun SettingsScreen(
     settings: RecorderSettings,
     onUpdateSettings: (RecorderSettings) -> RecorderSettings,
+    onSelectSaveDirectory: () -> Unit = {},
+    onResetSaveDirectory: () -> Unit = {},
     onOptimizeDevice: (DisplayMetrics) -> Unit,
     onBackClick: () -> Unit
 ) {
@@ -580,6 +586,87 @@ fun SettingsScreen(
                                 selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
                             )
                         )
+                    }
+                }
+            }
+
+            StudioSectionHeader(title = "Storage")
+
+            val hasCustomFolder = settings.saveDirectoryUri.isNotBlank()
+            val folderLabel = settings.saveDirectoryLabel.ifBlank { SaveDirectoryHelper.DEFAULT_FOLDER_LABEL }
+            StudioCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconBadge(
+                        icon = Icons.Rounded.FolderOpen,
+                        tint = MaterialTheme.colorScheme.primary,
+                        containerColor = MaterialTheme.colorScheme.primaryContainer
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Save Folder",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = folderLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (hasCustomFolder) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    SpecPill(label = if (hasCustomFolder) "CUSTOM" else "DEFAULT")
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Clips are recorded and verified safely first, then saved to this folder. Falls back to App Movies if the folder becomes unavailable.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = onSelectSaveDirectory,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("choose_save_directory_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(if (hasCustomFolder) "Change Folder" else "Choose Folder")
+                    }
+                    if (hasCustomFolder) {
+                        TextButton(
+                            onClick = onResetSaveDirectory,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("reset_save_directory_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.RestartAlt,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Reset")
+                        }
                     }
                 }
             }

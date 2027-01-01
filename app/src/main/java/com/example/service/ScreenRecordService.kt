@@ -26,6 +26,7 @@ import android.media.AudioManager
 import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.Environment
@@ -50,6 +51,7 @@ import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.audio.MicFilterParams
 import com.example.data.MicrophoneDetector
+import com.example.data.SaveDirectoryHelper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -58,6 +60,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -197,6 +200,7 @@ class ScreenRecordService : Service() {
     private var showWidget = true
     private var preferredMicDeviceId = -1
     private var shakeToStopEnabled = false
+    private var saveDirectoryUri = ""
 
     inner class LocalBinder : Binder() {
         fun getService(): ScreenRecordService = this@ScreenRecordService
@@ -219,6 +223,7 @@ class ScreenRecordService : Service() {
         const val ACTION_UPDATE_VOLUMES = "ACTION_UPDATE_VOLUMES"
         const val ACTION_UPDATE_MIC_FILTERS = "ACTION_UPDATE_MIC_FILTERS"
         const val ACTION_UPDATE_SHAKE_TO_STOP = "ACTION_UPDATE_SHAKE_TO_STOP"
+        const val ACTION_UPDATE_SAVE_DIRECTORY = "ACTION_UPDATE_SAVE_DIRECTORY"
 
         const val EXTRA_RESULT_CODE = "resultCode"
         const val EXTRA_RESULT_DATA = "resultData"
@@ -238,6 +243,7 @@ class ScreenRecordService : Service() {
         const val EXTRA_MIC_VOLUME = "micVolume"
         const val EXTRA_INTERNAL_VOLUME = "internalVolume"
         const val EXTRA_AUTO_START_RECORDING = "autoStartRecording"
+        const val EXTRA_SAVE_DIRECTORY_URI = "saveDirectoryUri"
 
         private val _isRecordingFlow = MutableStateFlow(false)
         val isRecordingFlow: StateFlow<Boolean> = _isRecordingFlow.asStateFlow()
@@ -278,6 +284,18 @@ class ScreenRecordService : Service() {
 
         private val _isWidgetVisibleFlow = MutableStateFlow(false)
         val isWidgetVisibleFlow: StateFlow<Boolean> = _isWidgetVisibleFlow.asStateFlow()
+
+        private val _saveDirectoryUriFlow = MutableStateFlow("")
+        val saveDirectoryUriFlow: StateFlow<String> = _saveDirectoryUriFlow.asStateFlow()
+
+        private val _isSavingFlow = MutableStateFlow(false)
+        val isSavingFlow: StateFlow<Boolean> = _isSavingFlow.asStateFlow()
+
+        private val _lastSavedTimestampFlow = MutableStateFlow(0L)
+        val lastSavedTimestampFlow: StateFlow<Long> = _lastSavedTimestampFlow.asStateFlow()
+
+        private val pendingExports = AtomicInteger(0)
+        private val exportExecutor = Executors.newSingleThreadExecutor()
 
         var isServiceRunning = false
             private set
@@ -442,6 +460,25 @@ class ScreenRecordService : Service() {
                 }
             }
         }
+
+        /**
+         * Updates the custom SAF save directory URI live so finalized recordings export there.
+         */
+        fun setSaveDirectoryUri(context: Context, uriString: String) {
+            _saveDirectoryUriFlow.value = uriString
+            activeInstance?.saveDirectoryUri = uriString
+            if (isServiceRunning) {
+                try {
+                    val intent = Intent(context, ScreenRecordService::class.java).apply {
+                        action = ACTION_UPDATE_SAVE_DIRECTORY
+                        putExtra(EXTRA_SAVE_DIRECTORY_URI, uriString)
+                    }
+                    context.startService(intent)
+                } catch (e: Exception) {
+                    Log.w("ScreenRecordService", "Could not dispatch save directory update", e)
+                }
+            }
+        }
     }
 
     override fun onCreate() {
@@ -513,6 +550,11 @@ class ScreenRecordService : Service() {
                     unregisterShakeListener()
                 }
             }
+            ACTION_UPDATE_SAVE_DIRECTORY -> {
+                val uriStr = intent.getStringExtra(EXTRA_SAVE_DIRECTORY_URI).orEmpty()
+                saveDirectoryUri = uriStr
+                _saveDirectoryUriFlow.value = uriStr
+            }
             ACTION_START -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 @Suppress("DEPRECATION")
@@ -528,6 +570,11 @@ class ScreenRecordService : Service() {
                 showWidget = intent.getBooleanExtra(EXTRA_SHOW_WIDGET, true)
                 shakeToStopEnabled = intent.getBooleanExtra(EXTRA_SHAKE_TO_STOP, false)
                 preferredMicDeviceId = intent.getIntExtra(EXTRA_PREFERRED_MIC_ID, -1)
+                if (intent.hasExtra(EXTRA_SAVE_DIRECTORY_URI)) {
+                    val uriStr = intent.getStringExtra(EXTRA_SAVE_DIRECTORY_URI).orEmpty()
+                    saveDirectoryUri = uriStr
+                    _saveDirectoryUriFlow.value = uriStr
+                }
                 if (intent.hasExtra(EXTRA_MIC_VOLUME)) {
                     _micVolumeFlow.value = intent.getFloatExtra(EXTRA_MIC_VOLUME, 0.4f).coerceIn(0f, 1f)
                 }
@@ -659,7 +706,9 @@ class ScreenRecordService : Service() {
             if (storageDir != null && !storageDir.exists()) {
                 storageDir.mkdirs()
             }
-            RecordingIntegrityGuard.cleanupOrphanTempFiles(storageDir)
+            if (!isSavingFlow.value) {
+                RecordingIntegrityGuard.cleanupOrphanTempFiles(storageDir)
+            }
 
             if (!RecordingIntegrityGuard.hasEnoughSpaceToStart(storageDir)) {
                 showToast("Not enough free storage (need at least 60 MB) to record safely")
@@ -958,18 +1007,66 @@ class ScreenRecordService : Service() {
             }
             mediaProjection = null
 
-            // Atomically verify MP4 container, tracks, and duration before exposing in Gallery
+            // Atomically verify MP4 container, tracks, and duration before exposing in Gallery.
+            // If a custom SAF folder is selected, stream off the main thread and fall back to App Movies on failure.
             if (wasRecordingActive && tempToFinalize != null && finalTarget != null) {
                 if (encoderCleanStop && tempToFinalize.exists()) {
-                    when (val outcome = RecordingIntegrityGuard.finalizeRecording(tempToFinalize, finalTarget)) {
-                        is RecordingIntegrityGuard.FinalizeOutcome.Saved -> {
-                            showToast(reasonMessage ?: "Recording saved & verified")
+                    val targetTreeUriStr = _saveDirectoryUriFlow.value.ifBlank { saveDirectoryUri }
+                    if (targetTreeUriStr.isNotBlank()) {
+                        val appCtx = applicationContext
+                        val treeUri = runCatching { Uri.parse(targetTreeUriStr) }.getOrNull()
+                        if (treeUri != null) {
+                            pendingExports.incrementAndGet()
+                            _isSavingFlow.value = true
+                            showToast("Saving recording to selected folder...")
+                            exportExecutor.execute {
+                                try {
+                                    val validation = RecordingIntegrityGuard.validateMp4(tempToFinalize)
+                                    if (!validation.isValid) {
+                                        try {
+                                            if (tempToFinalize.exists()) tempToFinalize.delete()
+                                        } catch (_: Exception) {
+                                        }
+                                        showToast(reasonMessage ?: "Stopped too early — prevented corrupt video")
+                                        return@execute
+                                    }
+
+                                    val exportedUri = SaveDirectoryHelper.exportMp4ToTree(
+                                        context = appCtx,
+                                        sourceTempFile = tempToFinalize,
+                                        displayName = finalTarget.name,
+                                        treeUri = treeUri
+                                    )
+                                    if (exportedUri != null) {
+                                        try {
+                                            tempToFinalize.delete()
+                                        } catch (_: Exception) {
+                                        }
+                                        val folderLabel = SaveDirectoryHelper.formatDisplayLabel(treeUri)
+                                        showToast(reasonMessage ?: "Saved to $folderLabel")
+                                    } else {
+                                        when (RecordingIntegrityGuard.finalizeRecording(tempToFinalize, finalTarget)) {
+                                            is RecordingIntegrityGuard.FinalizeOutcome.Saved -> {
+                                                showToast("Folder unavailable — saved to App Movies instead")
+                                            }
+                                            is RecordingIntegrityGuard.FinalizeOutcome.Discarded -> {
+                                                showToast(reasonMessage ?: "Could not save recording")
+                                            }
+                                        }
+                                    }
+                                    _lastSavedTimestampFlow.value = System.currentTimeMillis()
+                                } finally {
+                                    if (pendingExports.decrementAndGet() <= 0) {
+                                        pendingExports.set(0)
+                                        _isSavingFlow.value = false
+                                    }
+                                }
+                            }
+                        } else {
+                            finalizeToAppMovies(tempToFinalize, finalTarget, reasonMessage)
                         }
-                        is RecordingIntegrityGuard.FinalizeOutcome.Discarded -> {
-                            showToast(
-                                reasonMessage ?: "Stopped too early — prevented corrupt video"
-                            )
-                        }
+                    } else {
+                        finalizeToAppMovies(tempToFinalize, finalTarget, reasonMessage)
                     }
                 } else {
                     try {
@@ -1009,6 +1106,18 @@ class ScreenRecordService : Service() {
             _liveInternalDbFlow.value = -60f to -60f
             isStoppingRecording = false
             updateFloatingWidgetAppearance()
+        }
+    }
+
+    private fun finalizeToAppMovies(tempToFinalize: File, finalTarget: File, reasonMessage: String?) {
+        when (RecordingIntegrityGuard.finalizeRecording(tempToFinalize, finalTarget)) {
+            is RecordingIntegrityGuard.FinalizeOutcome.Saved -> {
+                _lastSavedTimestampFlow.value = System.currentTimeMillis()
+                showToast(reasonMessage ?: "Recording saved & verified")
+            }
+            is RecordingIntegrityGuard.FinalizeOutcome.Discarded -> {
+                showToast(reasonMessage ?: "Stopped too early — prevented corrupt video")
+            }
         }
     }
 
